@@ -1311,7 +1311,7 @@ class MeshHandling :
         z1 = cloud1_cam2[:, 2]
         z2 = cloud2_cam2[:, 2]
         valid_matches = np.isfinite(z1) & np.isfinite(z2)
-        if np.count_nonzero(valid_matches) < 8:
+        if np.count_nonzero(valid_matches) < 4:
             raise ValueError(f"Not enough valid 3D matches for Z correction: {np.count_nonzero(valid_matches)}")
         delta_z = float(np.median(z1[valid_matches] - z2[valid_matches]))
 

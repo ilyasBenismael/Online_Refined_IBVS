@@ -938,231 +938,279 @@ def save_representation_comparison_plots(
 
 # Main PIPELINE  =======================================================================================================
 
-def process_case(case_path: str, scene_name: str, case_nbr: int, variant: str = "", level=None, parent_case=1):
+import traceback
+
+
+def get_total_time_from_ibvs_infos(ibvs_infos):
+    """Total time in seconds = last timestamp - first timestamp."""
+    times = [info[6] for info in ibvs_infos.values()]
+    return max(times) - min(times)
+
+
+def process_case(case_path: str, scene_name: str, case_nbr: int,
+                 variant: str = "", level=None, parent_case=1):
 
     case_path = Path(case_path)
-    results_dir = case_path / "results"
+    results_dir = case_path / "results2"
     output_txt = results_dir / "results.txt"
-
-    is_init = variant.lower() == "init"
-    ibvs_filename = "des0_ibvs_infos.npy" if is_init else IBVS_INFOS_FILENAME
-    ibvs_infos_path = case_path / ibvs_filename
-
-    tag = f"{scene_name} case{parent_case} L{level} test{case_nbr}_{variant}"
-    print(f"--- Processing {tag} ---")
-
-    # A case marked with error.txt or errors.txt did not converge.
-    error_files = [
-        path
-        for path in case_path.glob("*.txt")
-        if path.stem.lower() in {"error", "errors"}
-    ]
-
     results_dir.mkdir(parents=True, exist_ok=True)
 
-    if error_files:
-        output_txt.write_text("Error : didn't converge\n")
-        print(f"    -> marked as error: {error_files[0].name}")
-        return
-
-    if not ibvs_infos_path.is_file():
-        print(f"[skip] missing IBVS file: {ibvs_infos_path}")
-        return
-
-    # Reset the output so reruns do not append duplicate results.
-    output_txt.write_text("")
-
-    gs1_sfm_path = case_path.parent.parent
-    gs1_sfm_aligned_path = gs1_sfm_path / "gs1_sfm_aligned"
+    is_init = variant.lower() == "init"
+    ibvs_infos_path = case_path / IBVS_INFOS_FILENAME
+    gs1_sfm_aligned_path = case_path.parent.parent / "gs1_sfm_aligned"
     desired_dir = case_path / "desired_imgs"
 
-    # The run log is in the case folder; output_txt is in case/results/.
-    source_results_txt = case_path / "results.txt"
-    total_time = (
-        get_total_time(str(source_results_txt))
-        if source_results_txt.is_file()
-        else None
-    )
+    tag = f"{scene_name} case{parent_case} L{level} test{case_nbr}_{variant}"
+    print(f"\n--- Processing {tag} ---", flush=True)
+    print(f"    case: {case_path}", flush=True)
+    print(f"    output: {results_dir}", flush=True)
 
-    add_line_to_text(str(output_txt), "----------- time -------------")
-    add_line_to_text(str(output_txt), f"total_time = {total_time}")
+    def write(line):
+        add_line_to_text(str(output_txt), line)
 
-    # Desired-image counts and similarity metrics are not available for init.
+    # Report exceptions without blocking independent processing steps.
+    def run_step(name, function):
+        print(f"    [start] {name}", flush=True)
+        try:
+            result = function()
+            print(f"    [done] {name}", flush=True)
+            return result
+        except Exception:
+            print(f"    [ERROR] {name}\n{traceback.format_exc()}", flush=True)
+            return None
+
+    def save_plot(name, function, *args, **kwargs):
+        function(*args, **kwargs)
+        path = Path(kwargs["save_path"])
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"Plot function did not save a nonempty file: {path}")
+        print(f"    [saved] {name}: {path}", flush=True)
+
+    error_files = [
+        path for path in case_path.glob("*.txt")
+        if path.stem.lower() in {"error", "errors"}]
+
+    output_txt.write_text("")
+
+    # Failed runs still need their final errors and plots.
+    if error_files:
+        write("Error : didn't converge")
+        print(
+            f"    [failed run] {error_files[0].name}; continuing analysis",
+            flush=True)
+
+    if not ibvs_infos_path.is_file():
+        print(f"    [skip] missing IBVS file: {ibvs_infos_path}", flush=True)
+        return
+
+    def load_ibvs():
+        data = np.load(ibvs_infos_path, allow_pickle=True).item()
+        if not isinstance(data, dict) or not data:
+            raise ValueError("IBVS data must be a nonempty dictionary.")
+        first_key = next(iter(data))
+        print(
+            f"    IBVS entries: {len(data)}, "
+            f"first key: {first_key}, entry length: {len(data[first_key])}",
+            flush=True,
+        )
+        return data
+
+    ibvs_infos = run_step("load IBVS data", load_ibvs)
+    if ibvs_infos is None:
+        return
+
+    def save_time():
+        total_time = get_total_time_from_ibvs_infos(ibvs_infos)
+        write("----------- time -------------")
+        write(f"total_time = {total_time}")
+
+    run_step("save total time", save_time)
+
     if not is_init:
-        nbr_des = get_last_des_nbr(str(desired_dir))
-        nbr_kfs = get_last_kf_nbr(str(case_path / "sfm" / "images"))
+        def save_counts():
+            write(f"nbr_des = {get_last_des_nbr(str(desired_dir))}")
+            write(f"nbr_kfs = {get_last_kf_nbr(str(case_path / 'sfm' / 'images'))}")
 
-        add_line_to_text(str(output_txt), f"nbr_des = {nbr_des}")
-        add_line_to_text(str(output_txt), f"nbr_kfs = {nbr_kfs}")
+        run_step("save desired-image and keyframe counts", save_counts)
 
-        # des0 vs masked GT desired image
-        gt_des = ImageHandling.load_np_img(str(desired_dir / "gt_des.png"))
-        des0 = ImageHandling.load_np_img(str(desired_dir / "des0.png"))
-        gt_des_mask_npy = MyUtils.load_frst_dict_np_elmnt(str(desired_dir / "des_masks.npy"))
-        gt_des_masked = ImageHandling.apply_mask_on_img(gt_des, gt_des_mask_npy)
-        ssim_val, psnr_val, lpips_val = ImageHandling.calc_imgs_sim_metrics(des0, gt_des_masked, 1)
+        def save_similarity():
+            gt_des = ImageHandling.load_np_img(str(desired_dir / "gt_des.png"))
+            des0 = ImageHandling.load_np_img(str(desired_dir / "des0.png"))
 
-        add_line_to_text(str(output_txt), "----------- imgs similarity -------------")
-        add_line_to_text(str(output_txt), f"des0_GTmasked_ssim = {ssim_val}")
-        add_line_to_text(str(output_txt), f"des0_GTmasked_psnr = {psnr_val}")
-        add_line_to_text(str(output_txt), f"des0_GTmasked_lpips = {lpips_val}")
-
-        # Initial desired image vs GT desired image
-        des0 = ImageHandling.load_np_img(str(desired_dir / "des0.png"))
-        ssim_val, psnr_val, lpips_val = ImageHandling.calc_imgs_sim_metrics(
-            des0, gt_des, 1
-        )
-
-        add_line_to_text(str(output_txt), f"initdes_GTdes_ssim = {ssim_val}")
-        add_line_to_text(str(output_txt), f"initdes_GTdes_psnr = {psnr_val}")
-        add_line_to_text(str(output_txt), f"initdes_GTdes_lpips = {lpips_val}")
-
-        # Final desired image vs GT desired image
-        last_des = get_last_des(str(desired_dir))
-        gt_des = ImageHandling.load_np_img(str(desired_dir / "gt_des.png"))
-        ssim_val, psnr_val, lpips_val = ImageHandling.calc_imgs_sim_metrics(
-            last_des, gt_des, 3
-        )
-
-        add_line_to_text(str(output_txt), f"finaldes_GTdes_ssim = {ssim_val}")
-        add_line_to_text(str(output_txt), f"finaldes_GTdes_psnr = {psnr_val}")
-        add_line_to_text(str(output_txt), f"finaldes_GTdes_lpips = {lpips_val}")
-
-    add_line_to_text(str(output_txt), "----------- ibvs infos -------------")
-
-    # Load the IBVS data. Init uses des0_ibvs_infos.npy.
-    ibvs_infos = np.load(ibvs_infos_path, allow_pickle=True).item()
-
-    if is_init:
-        normalized_infos = {}
-
-        for iteration, info in ibvs_infos.items():
-            info = list(info)
-
-            if len(info) == 5:
-                error, cond_nbr, velocity, matches, pose = info
-                # Insert a placeholder for the missing pose_error field.
-                info = [error, None, cond_nbr, velocity, matches, pose]
-            elif len(info) != 6:
-                raise ValueError(
-                    f"Unexpected init IBVS entry at iteration {iteration}: "
-                    f"expected 5 fields, got {len(info)}"
+            def save_metrics(prefix, image1, image2, mode):
+                ssim_val, psnr_val, lpips_val = (
+                    ImageHandling.calc_imgs_sim_metrics(image1, image2, mode)
                 )
+                write(f"{prefix}_ssim = {ssim_val}")
+                write(f"{prefix}_psnr = {psnr_val}")
+                write(f"{prefix}_lpips = {lpips_val}")
 
-            normalized_infos[iteration] = info
+            write("----------- imgs similarity -------------")
 
-        ibvs_infos = normalized_infos
+            def save_masked():
+                mask = MyUtils.load_frst_dict_np_elmnt(
+                    str(desired_dir / "des_masks.npy")
+                )
+                gt_des_masked = ImageHandling.apply_mask_on_img(gt_des, mask)
+                save_metrics("des0_GTmasked", des0, gt_des_masked, 1)
 
-    # Get the initial and target poses from the shared GS1 reconstruction.
-    configs_path = case_path / CONFIGS_FILENAME
+            run_step("initial image vs masked GT", save_masked)
+            run_step(
+                "initial image vs GT",
+                lambda: save_metrics("initdes_GTdes", des0, gt_des, 1),
+            )
+            run_step(
+                "final desired image vs GT",
+                lambda: save_metrics(
+                    "finaldes_GTdes", get_last_des(str(desired_dir)), gt_des, 3
+                ),
+            )
 
-    if is_init:
-        configs_candidates = [
-            case_path.parent / f"case_{case_nbr}_{other_variant}" / CONFIGS_FILENAME
-            for other_variant in ("gs", "mesh", "cloud")]
-        configs_path = next(
-            (path for path in configs_candidates if path.is_file()), None,)
-        if configs_path is None:
-            print(f"[skip] no sibling config found for init case: {case_path}")
-            return
-    else:
+        run_step("desired-image similarity", save_similarity)
+
+    write("----------- ibvs infos -------------")
+
+    # These metrics do not depend on loading the GT pose.
+    run_step(
+        "save iteration count", lambda: write(f"total_nbr_itrs = {get_total_nbr_of_itrs(ibvs_infos)}"))
+    run_step("save average condition number", lambda: write(f"avrg_condit_nbr = {get_avrg_condit_nbr(ibvs_infos)}"))
+
+
+    def save_pose_results():
         configs_path = case_path / CONFIGS_FILENAME
 
-    init_img_name = get_init_img_name_frm_txt(str(configs_path))
-    gt_img_name = f"level_{level}_{case_nbr}_des0.png"
-    gt_img_name = f"level_{level}_12_des0.png"
+        if not configs_path.is_file():
+            raise FileNotFoundError(f"Missing config: {configs_path}")
+        if not gs1_sfm_aligned_path.is_dir():
+            raise FileNotFoundError(
+                f"Missing aligned reconstruction: {gs1_sfm_aligned_path}"
+            )
 
-    T_init = get_img_pose_gs1(init_img_name, str(gs1_sfm_aligned_path))
-    T_gt = get_img_pose_gs1(gt_img_name, str(gs1_sfm_aligned_path))
+        init_img_name = get_init_img_name_frm_txt(str(configs_path))
+        gt_img_name = f"level_{level}_{case_nbr}_des0.png"
 
-    add_line_to_text(str(output_txt), f"init_img_gs1_name = {init_img_name}")
+        print(f"    config: {configs_path}", flush=True)
+        print(f"    reconstruction: {gs1_sfm_aligned_path}", flush=True)
+        print(f"    initial image: {init_img_name}", flush=True)
+        print(f"    GT image: {gt_img_name}", flush=True)
 
-    R_init, t_init = LinAlgeb.get_Rt_from_homog_matrix(T_init)
-    R_gt, t_gt = LinAlgeb.get_Rt_from_homog_matrix(T_gt)
+        T_init = get_img_pose_gs1(init_img_name, str(gs1_sfm_aligned_path))
+        T_gt = get_img_pose_gs1(gt_img_name, str(gs1_sfm_aligned_path))
 
-    R_diff_gt_init = LinAlgeb.rotation_diff(R_gt, R_init)
-    t_diff_gt_init = LinAlgeb.pose_distance(t_gt, t_init)
+        if T_init is None or T_gt is None:
+            raise ValueError("Initial or GT pose lookup returned None.")
 
-    add_line_to_text(str(output_txt), f"R_diff_gt_init_deg = {R_diff_gt_init}")
-    add_line_to_text(str(output_txt), f"t_diff_gt_init = {t_diff_gt_init}")
+        R_init, t_init = LinAlgeb.get_Rt_from_homog_matrix(T_init)
+        R_gt, t_gt = LinAlgeb.get_Rt_from_homog_matrix(T_gt)
 
-    # IBVS iteration count and average condition number
-    total_nbr_itrs = get_total_nbr_of_itrs(ibvs_infos)
-    avrg_condit_nbr = get_avrg_condit_nbr(ibvs_infos)
+        R_diff_gt_init = LinAlgeb.rotation_diff(R_gt, R_init)
+        t_diff_gt_init = LinAlgeb.pose_distance(t_gt, t_init)
 
-    add_line_to_text(str(output_txt), f"total_nbr_itrs = {total_nbr_itrs}")
-    add_line_to_text(str(output_txt), f"avrg_condit_nbr = {avrg_condit_nbr}")
+        write(f"init_img_gs1_name = {init_img_name}")
+        write(f"R_diff_gt_init_deg = {R_diff_gt_init}")
+        write(f"t_diff_gt_init = {t_diff_gt_init}")
 
-    # Rotation and translation errors for every IBVS iteration
-    iters_full, R_diffs_full, t_diffs_full = compute_pose_errors_per_iter(
-        ibvs_infos,
-        R_gt,
-        t_gt,
-        t_diff_gt_init,
+        if not np.isfinite(t_diff_gt_init) or t_diff_gt_init <= 0:
+            raise ValueError(
+                f"Cannot normalize translation error: initial distance = {t_diff_gt_init}"
+            )
+
+        iters_full, R_diffs_full, t_diffs_full = compute_pose_errors_per_iter(
+            ibvs_infos, R_gt, t_gt, t_diff_gt_init
+        )
+
+        if len(iters_full) == 0:
+            raise ValueError("compute_pose_errors_per_iter returned no iterations.")
+
+        np.save(results_dir / "R_diff_all.npy", R_diffs_full)
+        np.save(results_dir / "t_diff_all.npy", t_diffs_full)
+        print("    [saved] R_diff_all.npy and t_diff_all.npy", flush=True)
+
+        # Dictionaries use iteration keys; arrays use positional indices.
+        last_iter_full = iters_full[-1]
+        last_R = (
+            R_diffs_full[last_iter_full]
+            if isinstance(R_diffs_full, dict) else R_diffs_full[-1]
+        )
+        last_t = (
+            t_diffs_full[last_iter_full]
+            if isinstance(t_diffs_full, dict) else t_diffs_full[-1]
+        )
+
+        write(f"last_itr = {last_iter_full}")
+        write(f"R_diff_last_itr_deg = {last_R}")
+        write(f"t_diff_last_itr_norm = {last_t}")
+
+        return iters_full, R_diffs_full, t_diffs_full
+
+    pose_results = run_step("compute and save pose errors", save_pose_results)
+
+    # These plots can be generated even if GT pose processing fails.
+    def save_ibvs_plots():
+        iters_ibvs, errors_2d, velocities_6d = extract_2d_errors_and_velocities(
+            ibvs_infos
+        )
+        if len(iters_ibvs) == 0:
+            raise ValueError("No iterations available for 2D/velocity plots.")
+
+        errors_2d_dict = dict(zip(
+            np.asarray(iters_ibvs).tolist(),
+            np.asarray(errors_2d).tolist(),
+        ))
+
+        run_step(
+            "2D feature-error plot",
+            lambda: save_plot(
+                "2D feature error", plot_error_vs_iter,
+                iters_ibvs, errors_2d_dict,
+                ylabel="2D feature error",
+                title=f"{tag} - 2D feature error vs iteration",
+                save_path=str(results_dir / "error_2d_vs_iter.png"),
+            ),
+        )
+        run_step(
+            "velocity plot",
+            lambda: save_plot(
+                "6D velocity", plot_velocities_vs_iter,
+                iters_ibvs, velocities_6d,
+                title=f"{tag} - 6D camera velocity vs iteration",
+                save_path=str(results_dir / "velocity_6d_vs_iter.png"),
+            ),
+        )
+
+    run_step("extract IBVS data and generate plots", save_ibvs_plots)
+
+    if pose_results is not None:
+        iters_full, R_diffs_full, t_diffs_full = pose_results
+
+        run_step(
+            "rotation-error plot",
+            lambda: save_plot(
+                "rotation error", plot_error_vs_iter,
+                iters_full, R_diffs_full,
+                ylabel="R diff (deg)",
+                title=f"{tag} - R diff vs iter (full run)",
+                save_path=str(results_dir / "R_diff_full.png"),
+            ),
+        )
+        run_step(
+            "translation-error plot",
+            lambda: save_plot(
+                "translation error", plot_error_vs_iter,
+                iters_full, t_diffs_full,
+                ylabel="Normalized t diff",
+                title=f"{tag} - t diff vs iter (full run)",
+                save_path=str(results_dir / "t_diff_full.png"),
+            ),
+        )
+    else:
+        print("    [skip] pose plots: pose processing failed", flush=True)
+
+    print(
+        f"    -> Finished {tag}. Files present: "
+        f"{', '.join(sorted(path.name for path in results_dir.iterdir()))}",
+        flush=True,
     )
-
-    np.save(results_dir / "R_diff_all.npy", R_diffs_full)
-    np.save(results_dir / "t_diff_all.npy", t_diffs_full)
-
-    last_iter_full = iters_full[-1]
-    add_line_to_text(str(output_txt), f"last_itr = {last_iter_full}")
-    add_line_to_text(
-        str(output_txt),
-        f"R_diff_last_itr_deg = {R_diffs_full[last_iter_full]}",
-    )
-    add_line_to_text(
-        str(output_txt),
-        f"t_diff_last_itr_norm = {t_diffs_full[last_iter_full]}",
-    )
-
-    # 2D feature errors and six camera-velocity components
-    iters_ibvs, errors_2d, velocities_6d = extract_2d_errors_and_velocities(
-        ibvs_infos
-    )
-
-    errors_2d_dict = dict(zip(iters_ibvs.tolist(), errors_2d.tolist()))
-
-    plot_error_vs_iter(
-        iters_ibvs,
-        errors_2d_dict,
-        ylabel="2D feature error",
-        title=f"{tag} - 2D feature error vs iteration",
-        save_path=str(results_dir / "error_2d_vs_iter.png"),
-    )
-
-    plot_velocities_vs_iter(
-        iters_ibvs,
-        velocities_6d,
-        title=f"{tag} - 6D camera velocity vs iteration",
-        save_path=str(results_dir / "velocity_6d_vs_iter.png"),
-    )
-
-    # Pose-error plots
-    plot_error_vs_iter(
-        iters_full,
-        R_diffs_full,
-        ylabel="R diff (deg)",
-        title=f"{tag} - R diff vs iter (full run)",
-        save_path=str(results_dir / "R_diff_full.png"),
-    )
-
-    plot_error_vs_iter(
-        iters_full,
-        t_diffs_full,
-        ylabel="Normalized t diff",
-        title=f"{tag} - t diff vs iter (full run)",
-        save_path=str(results_dir / "t_diff_full.png"),
-    )
-
-    print(f"    -> done. Results saved to {results_dir}")
-
-
-
-
-
-
-
-
 
 
 
@@ -1993,7 +2041,6 @@ def _new_result_group(metrics_list):
     }
 
 
-
 def _write_result_group(file, title, group, metrics_list):
     file.write(f"\n----------- {title} -------------\n")
     file.write(f"number_converged_cases = {group['converged']}\n")
@@ -2016,7 +2063,9 @@ def _write_result_group(file, title, group, metrics_list):
         if values:
             mean = np.mean(values)
             std = np.std(values)
+            median = np.median(values)
             file.write(f"{key} = {mean:.3f} ± {std:.3f}\n")
+            file.write(f"{key}_median = {median:.3f}\n")
 
     file.write("\n----------- ibvs infos -------------\n")
     for key in metrics_list:
@@ -2027,7 +2076,9 @@ def _write_result_group(file, title, group, metrics_list):
         if values:
             mean = np.mean(values)
             std = np.std(values)
+            median = np.median(values)
             file.write(f"{key} = {mean:.3f} ± {std:.3f}\n")
+            file.write(f"{key}_median = {median:.3f}\n")
 
 
 
@@ -2066,7 +2117,7 @@ def compute_final_results(
                             / f"level_{lvl}"
                             / f"case_{case_nbr}_{variant}"
                         )
-                        results_dir = case_path / "results"
+                        results_dir = case_path / "results2"
 
                         if not case_path.is_dir():
                             print(f"[ignore] missing case: {case_path}")
@@ -2155,6 +2206,106 @@ def compute_final_results(
 
 
 
+# Saving a text with 2 columns for ibvs infos gs and init
+
+def save_gs_init_comparison(
+    base_dir,
+    scene_names,
+    parent_case_nbrs,
+    levels,
+    test_nbrs,
+    filename="gs_init_comparison.txt",
+):
+    base_dir = Path(base_dir)
+    output_path = base_dir / filename
+
+    metrics = {
+        "R_error": "R_diff_last_itr_deg",
+        "t_error": "t_diff_last_itr_norm",
+        "cond_nbr": "avrg_condit_nbr",
+        "ibvs_itrs": "total_nbr_itrs",
+    }
+
+    def read_metrics(results_path):
+        if not results_path.is_file():
+            print(f"[missing] {results_path}")
+            return {}
+
+        values = {}
+        for line in results_path.read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key.strip()] = value.strip()
+
+        for key in metrics.values():
+            if key not in values:
+                print(f"[missing metric] {key}: {results_path}")
+
+        return values
+
+    def format_value(value, label):
+        if value is None:
+            return "N/A"
+        try:
+            number = float(value)
+            return f"{number:.0f}" if label == "ibvs_itrs" else f"{number:.6f}"
+        except ValueError:
+            return value
+
+    width = 36
+    separator = "-" * (2 * width + 3)
+    count = 0
+
+    with output_path.open("w") as file:
+        file.write(f"{'GS':<{width}} | {'init':<{width}}\n")
+        file.write(separator + "\n")
+
+        for scene_name in scene_names:
+            for parent_nbr in parent_case_nbrs:
+                parent_path = (
+                    base_dir / scene_name / f"{scene_name}_case{parent_nbr}"
+                )
+
+                for level in levels:
+                    for case_nbr in test_nbrs:
+                        level_path = parent_path / f"level_{level}"
+                        gs_path = level_path / f"case_{case_nbr}_gs"
+                        init_path = level_path / f"case_{case_nbr}_init"
+
+                        if not gs_path.is_dir() and not init_path.is_dir():
+                            print(
+                                f"[skip] neither variant exists: "
+                                f"{scene_name} case{parent_nbr} L{level} test{case_nbr}"
+                            )
+                            continue
+
+                        gs_values = read_metrics(gs_path / "results2" / "results.txt")
+                        init_values = read_metrics(init_path / "results2" / "results.txt")
+
+                        count += 1
+                        title = (
+                            f"{count}. {scene_name} case{parent_nbr} "
+                            f"L{level} test{case_nbr}"
+                        )
+                        file.write(f"\n{title}\n")
+
+                        for label, key in metrics.items():
+                            gs_cell = (
+                                f"{label} = {format_value(gs_values.get(key), label)}"
+                            )
+                            init_cell = (
+                                f"{label} = {format_value(init_values.get(key), label)}"
+                            )
+                            file.write(
+                                f"{gs_cell:<{width}} | {init_cell:<{width}}\n"
+                            )
+
+                        file.write(separator + "\n")
+
+    print(f"[saved] {count} cases -> {output_path}")
+    return output_path
+
+
 
 
 
@@ -2166,6 +2317,8 @@ def compute_final_results(
 
 def main():
 
+    
+
 
     from pathlib import Path
 
@@ -2173,13 +2326,24 @@ def main():
 
     SCENE_NAMES = ["playroom", "livingroom", "thehouse"] 
     PARENT_CASE_NBRS = [1]      # the 'scene_name'_case1 / case2 / case3 folders
-    LEVELS = [1, 2, 3, 4]
-    TEST_NBRS = [1, 2]
-    VARIANTS = ["gs", "mesh", "cloud", "init" ] 
+    LEVELS = [4]
+    TEST_NBRS = [1, 4, 6, 12, 18, 19, 21, 25, 31, 32, 34, 38, 42, 46, 49]
+    VARIANTS = ["cloud", "mesh"] 
 
-    
-    # IBVS nd des img results for each case_______________________________________________________
+
     """
+    save_gs_init_comparison(
+        BASE_DIR,
+        SCENE_NAMES,
+        PARENT_CASE_NBRS,
+        LEVELS,
+        TEST_NBRS)
+    return
+    """
+
+
+    # IBVS nd des img results for each case_______________________________________________________
+    #"""
     for scene_name in SCENE_NAMES:
         for parent_nbr in PARENT_CASE_NBRS:
             parent_case_path = BASE_DIR / scene_name / f"{scene_name}_case{parent_nbr}"
@@ -2199,18 +2363,20 @@ def main():
                             continue
 
                         process_case(str(case_path), scene_name, case_nbr, variant=variant, level=lvl, parent_case=parent_nbr)    
-    #return
-    """
+    return
+    #"""
+
 
 
     # IBVS nd des img results for all cases_______________________________________________________
 
-    #"""
+    """
     # final results, one txt per representation
     compute_semi_final_results(BASE_DIR, SCENE_NAMES, PARENT_CASE_NBRS, LEVELS, TEST_NBRS, VARIANTS)
     
     #return
-    #"""
+    """
+
 
 
     # Compa results for the 3 representations_________________________________________________________
@@ -2251,6 +2417,7 @@ def main():
     """
 
 
+
     # showing the 3D trajectories for GS !! __________________________________________________
     """
     show_all_scenes_trajectories(BASE_DIR, SCENE_NAMES, parent_nbr=1,
@@ -2273,3 +2440,14 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
+

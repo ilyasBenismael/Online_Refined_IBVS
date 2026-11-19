@@ -165,23 +165,9 @@ class MyUtils :
 
     @staticmethod
     def save_accumulated_arrays(npy_path, storage):
-        """Save accumulated iterations using the original {iteration: array} format."""
-
         if not storage:
             return
-
-        data = {}
-
-        # Preserve any data already present in the file
-        if os.path.exists(npy_path):
-            try:
-                data = np.load(npy_path, allow_pickle=True).item()
-            except (EOFError, ValueError, OSError):
-                print(f"Corrupted NPY file replaced: {npy_path}")
-
-        data.update(storage)
-        np.save(npy_path, data, allow_pickle=True)
-
+        np.save(npy_path, dict(storage), allow_pickle=True)
 
 
 

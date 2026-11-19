@@ -46,7 +46,7 @@ class IbvsTools :
 
         self.dvs_dt = 0.5
         self.dvs_mu = 0.01
-        self.dvs_lamda = 1
+        self.dvs_lamda = 4
 
 
     """
@@ -420,6 +420,7 @@ class IbvsTools :
                 print(f"Cost {i} :", cost)
 
                 # 3- Checking oscillations
+                """
                 if len(costs) >= 10:
                     last_10 = costs[-10:]
                     # 1. Oscillation check (if in last 10 iters we didn't improve with 5 pxls)
@@ -435,7 +436,7 @@ class IbvsTools :
                     if diverging:
                         print("divering")
                         return cur_pose
-                    
+                """            
 
                 if (i % 5) == 0 :
                     current_diff_img = ImageHandling.compute_grayscale_difference(gray_cur, gray_des)
@@ -484,40 +485,53 @@ class IbvsTools :
             Boolean mask indicating the matches to keep.
         """
 
-        if mask1 is None :
-            mask1 = MyUtils.get_dummy_mask(self.CAM_W, self.CAM_H)
-
-        if mask2 is None :
-            mask2 = MyUtils.get_dummy_mask(self.CAM_W, self.CAM_H)
-
         kpts1 = np.asarray(kpts_img1).astype(np.int32)
         kpts2 = np.asarray(kpts_img2).astype(np.int32)
-        mask1 = np.asarray(mask1, dtype=bool)
-        mask2 = np.asarray(mask2, dtype=bool)
 
-        # Distance from each valid pixel to the nearest invalid region
-        if dist1 is None :
-            dist1 = distance_transform_edt(mask1)
-        if dist2 is None :
-            dist2 = distance_transform_edt(mask2)
+        if mask1 is None :
+            safe1 = np.ones(len(kpts1), dtype=bool)
+        
+        else :
+            mask1 = np.asarray(mask1, dtype=bool)
 
-        x1, y1 = kpts1[:, 0], kpts1[:, 1]
-        x2, y2 = kpts2[:, 0], kpts2[:, 1]
+            # Distance from each valid pixel to the nearest invalid region
+            if dist1 is None :
+                dist1 = distance_transform_edt(mask1)
+            x1, y1 = kpts1[:, 0], kpts1[:, 1]
+            h1, w1 = mask1.shape
+            
+            # Check that keypoints are inside their corresponding masks
+            valid1 = (x1 >= 0) & (x1 < w1) & (y1 >= 0) & (y1 < h1)
+            
+            # we init considere all kpts invalid
+            safe1 = np.zeros(len(kpts1), dtype=bool)
+            
+            # then turn the safe ones to true (ones far 10pxls frm borders(masks))
+            safe1[valid1] = dist1[y1[valid1], x1[valid1]] >= margin
 
-        h1, w1 = mask1.shape
-        h2, w2 = mask2.shape
 
-        # Check that keypoints are inside their corresponding masks
-        valid1 = (x1 >= 0) & (x1 < w1) & (y1 >= 0) & (y1 < h1)
-        valid2 = (x2 >= 0) & (x2 < w2) & (y2 >= 0) & (y2 < h2)
+        if mask2 is None :
+            safe2 = np.ones(len(kpts2), dtype=bool)
 
-        # we init considere all kpts invalid
-        safe1 = np.zeros(len(kpts1), dtype=bool)
-        safe2 = np.zeros(len(kpts2), dtype=bool)
+        else :
+            mask2 = np.asarray(mask2, dtype=bool)
 
-        # then turn the safe ones to true (ones far 10pxls frm borders(masks))
-        safe1[valid1] = dist1[y1[valid1], x1[valid1]] >= margin
-        safe2[valid2] = dist2[y2[valid2], x2[valid2]] >= margin
+            # Distance from each valid pixel to the nearest invalid region
+            if dist2 is None :
+                dist2 = distance_transform_edt(mask2)
+            
+            x2, y2 = kpts2[:, 0], kpts2[:, 1]
+            h2, w2 = mask2.shape
+
+            # Check that keypoints are inside their corresponding masks
+            valid2 = (x2 >= 0) & (x2 < w2) & (y2 >= 0) & (y2 < h2)
+
+            # we init considere all kpts invalid
+            safe2 = np.zeros(len(kpts2), dtype=bool)
+
+            # then turn the safe ones to true (ones far 10pxls frm borders(masks))
+            safe2[valid2] = dist2[y2[valid2], x2[valid2]] >= margin
+
 
         # A match is valid only when both sides are safe
         return (safe1 & safe2), dist1, dist2
@@ -581,78 +595,100 @@ class IbvsTools :
 
 
 
+    @staticmethod
+    def _sampson_sq(F, p1, p2):
+        x1 = np.c_[p1, np.ones(len(p1))]
+        x2 = np.c_[p2, np.ones(len(p2))]
 
+        Fx1 = x1 @ F.T
+        Ftx2 = x2 @ F
 
+        num = np.sum(x2 * Fx1, axis=1) ** 2
+        den = (
+            Fx1[:, 0]**2 + Fx1[:, 1]**2
+            + Ftx2[:, 0]**2 + Ftx2[:, 1]**2
+        )
 
-
-
-    
-
-
+        return num / np.maximum(den, 1e-12)
 
 
     @staticmethod
     def filter_matches_ransac(
-        matches_cur,
-        matches_des,
-        ransac_threshold=2.0,
-        confidence=0.999
-    ):
-        """
-        Remove geometrically inconsistent matches using fundamental-matrix RANSAC.
+            matches_cur, matches_des,
+            ransac_threshold=0.75, confidence=0.999,
+            min_matches=4, pad_factor=2.0, match_scores=None):
 
-        Parameters
-        ----------
-        matches_cur : np.ndarray, shape (N, 2)
-            Matched (u, v) coordinates in the current image.
+        p1 = np.asarray(matches_cur, dtype=np.float32).reshape(-1, 2)
+        p2 = np.asarray(matches_des, dtype=np.float32).reshape(-1, 2)
 
-        matches_des : np.ndarray, shape (N, 2)
-            Corresponding coordinates in the desired image.
+        if len(p1) != len(p2):
+            raise ValueError("Correspondence arrays must have the same length.")
 
-        ransac_threshold : float
-            Maximum epipolar distance in pixels for an inlier.
+        if min_matches < 4:
+            raise ValueError("min_matches must be at least 4.")
 
-        confidence : float
-            Confidence used by RANSAC.
+        # Cannot return more distinct matches than the available candidates.
+        target_count = min(min_matches, len(p1))
 
-        Returns
-        -------
-        inlier_cur : np.ndarray, shape (M, 2)
-        inlier_des : np.ndarray, shape (M, 2)
-        """
+        # Used only when F cannot be estimated.
+        if match_scores is not None:
+            scores = np.asarray(match_scores, dtype=float).reshape(-1)
+            if len(scores) != len(p1):
+                raise ValueError("match_scores must have one score per match.")
 
-        matches_cur = np.asarray(matches_cur, dtype=np.float32)
-        matches_des = np.asarray(matches_des, dtype=np.float32)
+            scores = np.where(np.isfinite(scores), scores, -np.inf)
+            fallback_indices = np.argsort(-scores, kind="stable")[:target_count]
+        else:
+            # Input order is not assumed to be confidence-sorted.
+            fallback_indices = np.arange(target_count)
 
-        if len(matches_cur) < 6:
-            print(f"Geometric filtering rejected: only {len(matches_cur)} matches")
-            return matches_cur[:0], matches_des[:0]
+        if len(p1) < 8:
+            return p1[fallback_indices], p2[fallback_indices]
 
-        F, inlier_mask = cv2.findFundamentalMat(
-            matches_cur,
-            matches_des,
-            method=cv2.FM_RANSAC,
-            ransacReprojThreshold=ransac_threshold,
-            confidence=confidence
-        )
+        try:
+            F, mask = cv2.findFundamentalMat(
+                p1, p2,
+                method=cv2.USAC_MAGSAC,
+                ransacReprojThreshold=ransac_threshold,
+                confidence=confidence,
+                maxIters=2000
+            )
+        except cv2.error:
+            F, mask = None, None
 
-        if F is None or inlier_mask is None:
-            print("RANSAC failed to estimate the fundamental matrix.")
-            return matches_cur[:0], matches_des[:0]
+        if (
+            F is None or mask is None
+            or F.shape != (3, 3)
+            or not np.all(np.isfinite(F))
+            or np.linalg.norm(F) == 0
+            or mask.size != len(p1)
+        ):
+            print(f"!!!! F estimation failed; returning {target_count} fallback matches")
+            return p1[fallback_indices], p2[fallback_indices]
 
-        inlier_mask = inlier_mask.ravel().astype(bool)
+        inliers = mask.ravel().astype(bool)
+        missing = target_count - int(inliers.sum())
 
-        inlier_cur = matches_cur[inlier_mask]
-        inlier_des = matches_des[inlier_mask]
+        if missing > 0:
+            rejected_indices = np.flatnonzero(~inliers)
+            sampson_errors = IbvsTools._sampson_sq(F, p1, p2)
+            sampson_errors = np.where(
+                np.isfinite(sampson_errors), sampson_errors, np.inf
+            )
 
-        #print( f"RANSAC: {len(inlier_cur)}/{len(matches_cur)} " f"matches retained " f"({100 * len(inlier_cur) / len(matches_cur):.1f}%).")
+            # Add rejected matches in ascending Sampson-error order.
+            ranked_indices = rejected_indices[
+                np.argsort(sampson_errors[rejected_indices], kind="stable")
+            ]
+            inliers[ranked_indices[:missing]] = True
 
-        return inlier_cur, inlier_des
+            print(f"!!!! Added {missing} fallback matches with smallest Sampson errors")
+
+        return p1[inliers], p2[inliers]
 
 
-
-
-    def filtered_matching(self, img1, img2, max_matches, mask1 = None, mask2 = None, min_cossim=0.83):
+    
+    def filtered_matching(self, img1, img2, max_matches, mask1=None, mask2=None, min_cossim=0.83, img1_kpts=None, img1_desc=None, img2_kpts=None, img2_desc=None, img1_dist=None, img2_dist=None) :
         """
         input :
         -imgs nd mask: 2d npy
@@ -662,23 +698,20 @@ class IbvsTools :
         -->  border filter with mask, outlier filter ransac, distributed selction
         
         return :
-        mtches_img1, mtches_img2 (np (list of corresp 2d coords : ints))
+        mtches_img1, mtches_img2,, dist1, dist2 (np (list of corresp 2d coords : ints))
         """
 
-        img1_kpts, img1_desc = self.get_xfeat_kpts(img1)
-        img2_kpts, img2_desc = self.get_xfeat_kpts(img2)
+        if img1_kpts is None :
+            img1_kpts, img1_desc = self.get_xfeat_kpts(img1)
+        
+        if img2_kpts is None :
+            img2_kpts, img2_desc = self.get_xfeat_kpts(img2)
 
         idxs0, idxs1 = self.xfeat.match(img2_desc, img1_desc, min_cossim=min_cossim)
         matches_img2 = img2_kpts[idxs0].detach().cpu().numpy()
         matches_img1 = img1_kpts[idxs1].detach().cpu().numpy()
 
-        if mask1 is None :
-            mask1 = MyUtils.get_dummy_mask(self.CAM_W, self.CAM_H)
-
-        if mask2 is None :
-            mask2 = MyUtils.get_dummy_mask(self.CAM_W, self.CAM_H)
-
-        safe_indices, _, _ = self.border_safe_indices(matches_img1, matches_img2, mask1, mask2)
+        safe_indices, dist1, dist2 = self.border_safe_indices(matches_img1, matches_img2, mask1, mask2, dist1=img1_dist, dist2=img2_dist)
         
         matches_img2 = matches_img2[safe_indices]
         matches_img1 = matches_img1[safe_indices]
@@ -690,7 +723,7 @@ class IbvsTools :
         matches_img2 = matches_img2.astype(np.int32)
         matches_img1 = matches_img1.astype(np.int32)
 
-        return matches_img1, matches_img2
+        return matches_img1, matches_img2, dist1, dist2
 
     
 
