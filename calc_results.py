@@ -12,6 +12,7 @@ import glob
 import re
 import cv2
 from datetime import datetime
+from matplotlib.patches import Rectangle
 from pathlib import Path
 import open3d as o3d
 
@@ -690,40 +691,41 @@ def find_first_curve_difference(
 
 
 
-
-
-
-
-
 def save_representation_comparison_plots(
-    base_dir, scene_name, parent_nbr, lvl, case_nbr
-):
+    base_dir, scene_name, parent_nbr, lvl, case_nbr,
+    xlim=(0, 900),             # (x_min, x_max) for all plots, or None = auto
+    linear_ylim=(-0.20, 0.20),    # (y_min, y_max) for the linear velocity plots, or None = auto
+    angular_ylim=(-0.04, 0.04)):
     """
-    Compare Cloud, Mesh, 3DGS, and Init for one test case.
+    Compare No refinement, 3DGS, Mesh, and Cloud for one test case.
 
-    Saves plots into:
+    Saves the 2D-error plot and the 8-subplot velocity figure into:
         <base_dir>/<scene>/<scene>_case<parent>/represenations_comparison/
+
+    Any of xlim / linear_ylim / angular_ylim left as None is computed
+    automatically as the full min/max range of all four representations,
+    so no value is ever clipped. If you pass fixed limits that cut off data,
+    a warning is printed.
+
+    Requires: os, numpy as np, matplotlib.pyplot as plt,
+              from matplotlib.patches import Rectangle
     """
     representation_settings = {
-        "Cloud": {
-            "folder_suffix": "cloud",
-            "filename": IBVS_INFOS_FILENAME,
-            "color": "tab:orange",
-        },
-        "Mesh": {
-            "folder_suffix": "mesh",
-            "filename": IBVS_INFOS_FILENAME,
-            "color": "tab:green",
+        "No refinement": {
+            "folder_suffix": "init",
+            "filename": "des0_ibvs_infos.npy",
         },
         "3DGS": {
             "folder_suffix": "gs",
             "filename": IBVS_INFOS_FILENAME,
-            "color": "tab:blue",
         },
-        "Init": {
-            "folder_suffix": "init",
-            "filename": "des0_ibvs_infos.npy",
-            "color": "tab:purple",
+        "Mesh": {
+            "folder_suffix": "mesh",
+            "filename": IBVS_INFOS_FILENAME,
+        },
+        "Cloud": {
+            "folder_suffix": "cloud",
+            "filename": IBVS_INFOS_FILENAME,
         },
     }
 
@@ -743,14 +745,17 @@ def save_representation_comparison_plots(
         )
 
         if not os.path.isfile(ibvs_infos_path):
-            print(f"[skip] {tag}: {representation} IBVS file not found: {ibvs_infos_path}")
+            print(
+                f"[skip] {tag}: {representation} IBVS file not found: "
+                f"{ibvs_infos_path}"
+            )
             return
 
         ibvs_infos = np.load(ibvs_infos_path, allow_pickle=True).item()
 
         # Init entries are [error, condition, velocity, matches, pose].
-        # Add the missing pose_error slot to match the regular six-field layout.
-        if representation == "Init":
+        # Add the missing pose_error slot to match the regular layout.
+        if representation == "No refinement":
             normalized_infos = {}
 
             for iteration, info in ibvs_infos.items():
@@ -761,8 +766,8 @@ def save_representation_comparison_plots(
                     info = [error, None, cond_nbr, velocity, matches, pose]
                 elif len(info) != 6:
                     print(
-                        f"[skip] {tag}: unexpected Init entry length "
-                        f"at iteration {iteration}: {len(info)}"
+                        f"[skip] {tag}: unexpected No refinement entry "
+                        f"length at iteration {iteration}: {len(info)}"
                     )
                     return
 
@@ -775,10 +780,9 @@ def save_representation_comparison_plots(
         )
 
         comparison_data[representation] = {
-            "iterations": iterations,
-            "errors_2d": errors_2d,
-            "velocities": velocities,
-            "color": settings["color"],
+            "iterations": np.asarray(iterations),
+            "errors_2d": np.asarray(errors_2d),
+            "velocities": np.asarray(velocities),
         }
 
     comparison_dir = os.path.join(
@@ -786,18 +790,18 @@ def save_representation_comparison_plots(
     )
     os.makedirs(comparison_dir, exist_ok=True)
 
-    # Check whether each non-3DGS curve first differs from the 3DGS curve.
+    # Compare each 2D-error curve with the 3DGS curve.
     gs_data = comparison_data["3DGS"]
 
-    for representation, representation_data in comparison_data.items():
+    for representation, data in comparison_data.items():
         if representation == "3DGS":
             continue
 
         first_difference, difference_value = find_first_curve_difference(
             gs_data["iterations"],
             gs_data["errors_2d"],
-            representation_data["iterations"],
-            representation_data["errors_2d"],
+            data["iterations"],
+            data["errors_2d"],
             tolerance=1e-8,
         )
 
@@ -813,7 +817,24 @@ def save_representation_comparison_plots(
                 f"absolute difference = {difference_value:.12e}"
             )
 
-    # 2D feature error comparison
+    # Shared x range over all 4 representations (fixed if given as a parameter)
+    all_iterations = np.concatenate(
+        [d["iterations"] for d in comparison_data.values()]
+    )
+    if xlim is not None:
+        X_MIN, X_MAX = float(xlim[0]), float(xlim[1])
+        if all_iterations.min() < X_MIN or all_iterations.max() > X_MAX:
+            print(
+                f"[warning] {tag}: xlim={xlim} cuts off data "
+                f"(data range: {all_iterations.min():.0f} to {all_iterations.max():.0f})"
+            )
+    else:
+        X_MIN = float(np.min(all_iterations))
+        X_MAX = float(np.max(all_iterations))
+        if X_MIN == X_MAX:
+            X_MAX = X_MIN + 1
+
+    # Save the 2D feature-error comparison.
     plt.figure(figsize=(10, 6))
 
     for representation, data in comparison_data.items():
@@ -821,11 +842,11 @@ def save_representation_comparison_plots(
             data["iterations"],
             data["errors_2d"],
             label=representation,
-            color=data["color"],
             linewidth=1.1,
             alpha=0.9,
         )
 
+    plt.xlim(X_MIN, X_MAX)
     plt.xlabel("IBVS iteration")
     plt.ylabel("2D feature error")
     plt.title(f"{tag}: 2D feature error")
@@ -839,99 +860,535 @@ def save_representation_comparison_plots(
     )
     plt.close()
 
-    velocity_names = [
-        r"$v_x$", r"$v_y$", r"$v_z$",
-        r"$\omega_x$", r"$\omega_y$", r"$\omega_z$",
+    # One color per velocity component.
+    linear_components = [
+        (0, r"$v_x$", "tab:blue"),
+        (1, r"$v_y$", "tab:orange"),
+        (2, r"$v_z$", "tab:green"),
     ]
-    velocity_filenames = ["vx", "vy", "vz", "wx", "wy", "wz"]
+    angular_components = [
+        (3, r"$\omega_x$", "tab:red"),
+        (4, r"$\omega_y$", "tab:purple"),
+        (5, r"$\omega_z$", "tab:brown"),
+    ]
 
-    # Save each velocity component separately.
-    for component_index in range(6):
-        plt.figure(figsize=(10, 5))
+    def component_values(component_indices):
+        return np.concatenate(
+            [
+                np.asarray(d["velocities"])[:, component_indices].ravel()
+                for d in comparison_data.values()
+            ]
+        )
 
-        for representation, data in comparison_data.items():
-            plt.plot(
-                data["iterations"],
-                data["velocities"][:, component_index],
-                label=representation,
-                color=data["color"],
-                linewidth=1.0,
-                alpha=0.9,
+    def shared_ylim(component_indices, margin=0.05):
+        # Full min/max range of all 4 representations: nothing is clipped.
+        values = component_values(component_indices)
+        low, high = float(np.nanmin(values)), float(np.nanmax(values))
+        if low == high:
+            low, high = low - 1.0, high + 1.0
+        span = high - low
+        return low - margin * span, high + margin * span
+
+    def check_clipping(name, ylim, component_indices):
+        values = component_values(component_indices)
+        data_min, data_max = float(np.nanmin(values)), float(np.nanmax(values))
+        if data_min < ylim[0] or data_max > ylim[1]:
+            print(
+                f"[warning] {tag}: {name} ylim={ylim} cuts off data "
+                f"(data range: {data_min:.4f} to {data_max:.4f})"
             )
 
-        plt.axhline(
-            y=0.0, color="black", linestyle=":", linewidth=0.8, alpha=0.7
-        )
-        plt.xlabel("IBVS iteration")
-        plt.ylabel(
-            "Linear velocity" if component_index < 3 else "Angular velocity"
-        )
-        plt.title(f"{tag}: {velocity_names[component_index]}")
-        plt.grid(True, linestyle="--", alpha=0.35)
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(
-            os.path.join(
-                comparison_dir,
-                f"{file_prefix}_{velocity_filenames[component_index]}_comparison.png",
-            ),
-            dpi=300,
-            bbox_inches="tight",
-        )
-        plt.close()
+    # Fixed y-ranges, identical for all subplots of the same kind.
+    if linear_ylim is not None:
+        LINEAR_YLIM = tuple(linear_ylim)
+        check_clipping("linear", LINEAR_YLIM, [0, 1, 2])
+    else:
+        LINEAR_YLIM = shared_ylim([0, 1, 2])
 
-    # Combined 2x3 velocity figure.
-    figure, axes = plt.subplots(
-        nrows=2, ncols=3, figsize=(15, 7), sharex=True
+    if angular_ylim is not None:
+        ANGULAR_YLIM = tuple(angular_ylim)
+        check_clipping("angular", ANGULAR_YLIM, [3, 4, 5])
+    else:
+        ANGULAR_YLIM = shared_ylim([3, 4, 5])
+
+    # Each representation's linear and angular subplots are grouped together.
+    # A narrow spacer column separates the two representation boxes of a row.
+    figure = plt.figure(figsize=(22, 11))
+    grid = figure.add_gridspec(
+        nrows=2,
+        ncols=5,
+        width_ratios=[1, 1, 0.02, 1, 1],
+        left=0.05,
+        right=0.985,
+        bottom=0.09,
+        top=0.86,
+        wspace=0.25,
+        hspace=0.55,
     )
-    axes = axes.flatten()
 
-    for component_index, axis in enumerate(axes):
-        for representation, data in comparison_data.items():
-            axis.plot(
-                data["iterations"],
-                data["velocities"][:, component_index],
-                label=representation,
-                color=data["color"],
+    subplot_positions = {
+        "No refinement": (0, 0),
+        "3DGS": (0, 3),
+        "Mesh": (1, 0),
+        "Cloud": (1, 3),
+    }
+    display_names = {
+        "No refinement": "No refinement",
+        "3DGS": "3DGS",
+        "Mesh": "Mesh",
+        "Cloud": "Cloud",
+    }
+
+    axes_by_representation = {}
+
+    for representation, (row, first_col) in subplot_positions.items():
+        data = comparison_data[representation]
+        iterations = data["iterations"]
+        velocities = data["velocities"]
+
+        linear_axis = figure.add_subplot(grid[row, first_col])
+        angular_axis = figure.add_subplot(grid[row, first_col + 1])
+        axes_by_representation[representation] = (linear_axis, angular_axis)
+
+        for component_index, label, color in linear_components:
+            linear_axis.plot(
+                iterations,
+                velocities[:, component_index],
+                label=label,
+                color=color,
                 linewidth=0.9,
                 alpha=0.9,
             )
 
-        axis.axhline(
-            y=0.0, color="black", linestyle=":", linewidth=0.7, alpha=0.7
-        )
-        axis.set_title(velocity_names[component_index])
-        axis.set_xlabel("IBVS iteration")
-        axis.set_ylabel(
-            "Linear velocity" if component_index < 3 else "Angular velocity"
-        )
-        axis.grid(True, linestyle="--", alpha=0.3)
+        for component_index, label, color in angular_components:
+            angular_axis.plot(
+                iterations,
+                velocities[:, component_index],
+                label=label,
+                color=color,
+                linewidth=0.9,
+                alpha=0.9,
+            )
 
-    legend_handles, legend_labels = axes[0].get_legend_handles_labels()
-    figure.legend(
-        legend_handles,
-        legend_labels,
-        loc="upper center",
-        ncol=4,
-        bbox_to_anchor=(0.5, 1.01),
-    )
-    figure.suptitle(f"{tag}: camera velocity comparison", y=1.04)
-    figure.tight_layout()
+        linear_axis.set_ylim(*LINEAR_YLIM)
+        angular_axis.set_ylim(*ANGULAR_YLIM)
+
+        linear_axis.set_title("Linear velocities", fontsize=11, pad=6)
+        angular_axis.set_title("Angular velocities", fontsize=11, pad=6)
+
+        for axis in (linear_axis, angular_axis):
+            axis.axhline(
+                y=0.0,
+                color="black",
+                linestyle=":",
+                linewidth=0.7,
+                alpha=0.7,
+            )
+            # Mark where this representation's IBVS run ended
+            # (not drawn if it falls outside the fixed x range).
+            axis.axvline(
+                float(np.max(iterations)),
+                color="gray",
+                linestyle="--",
+                linewidth=0.8,
+                alpha=0.8,
+            )
+            axis.grid(True, linestyle="--", alpha=0.3)
+            axis.legend(fontsize=8)
+            axis.set_xlabel("IBVS iteration")
+
+            # Same x range in all subplots.
+            axis.set_xlim(X_MIN, X_MAX)
+
+    # Draw once so tick labels, axis labels and titles have real extents.
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    to_figure = figure.transFigure.inverted()
+
+    pad = 0.010          # padding around the content inside the box
+    label_space = 0.035  # room at the top of the box for the representation name
+
+    for representation, (linear_axis, angular_axis) in axes_by_representation.items():
+        # Tight boxes include ticks, tick labels, axis labels and titles.
+        boxes = [
+            axis.get_tightbbox(renderer).transformed(to_figure)
+            for axis in (linear_axis, angular_axis)
+        ]
+
+        box_left = min(b.x0 for b in boxes) - pad
+        box_right = max(b.x1 for b in boxes) + pad
+        box_bottom = min(b.y0 for b in boxes) - pad
+        box_top = max(b.y1 for b in boxes) + pad + label_space
+
+        figure.add_artist(
+            Rectangle(
+                (box_left, box_bottom),
+                box_right - box_left,
+                box_top - box_bottom,
+                transform=figure.transFigure,
+                fill=False,
+                edgecolor="black",
+                linewidth=1.2,
+            )
+        )
+        figure.text(
+            (box_left + box_right) / 2,
+            box_top - label_space / 2 - pad / 2,
+            display_names[representation],
+            ha="center",
+            va="center",
+            fontsize=13,
+            fontweight="bold",
+        )
+
+    # No overall title.
     figure.savefig(
-        os.path.join(comparison_dir, f"{file_prefix}_6d_comparison.png"),
+        os.path.join(
+            comparison_dir,
+            f"{file_prefix}_velocities_4_representations.png",
+        ),
         dpi=300,
         bbox_inches="tight",
     )
     plt.close(figure)
 
     print(f"Representation comparison plots saved to: {comparison_dir}")
+    """
+    Compare No refinement, 3DGS, Mesh, and Cloud for one test case.
 
+    Saves the 2D-error plot and the 8-subplot velocity figure into:
+        <base_dir>/<scene>/<scene>_case<parent>/represenations_comparison/
 
+    Any of xlim / linear_ylim / angular_ylim left as None is computed
+    automatically from the data of all four representations.
 
+    Requires: os, numpy as np, matplotlib.pyplot as plt,
+              from matplotlib.patches import Rectangle
+    """
+    representation_settings = {
+        "No refinement": {
+            "folder_suffix": "init",
+            "filename": "des0_ibvs_infos.npy",
+        },
+        "3DGS": {
+            "folder_suffix": "gs",
+            "filename": IBVS_INFOS_FILENAME,
+        },
+        "Mesh": {
+            "folder_suffix": "mesh",
+            "filename": IBVS_INFOS_FILENAME,
+        },
+        "Cloud": {
+            "folder_suffix": "cloud",
+            "filename": IBVS_INFOS_FILENAME,
+        },
+    }
 
+    parent_case_path = os.path.join(
+        base_dir, scene_name, f"{scene_name}_case{parent_nbr}"
+    )
+    tag = f"{scene_name.capitalize()} L{lvl} case {case_nbr}"
+    file_prefix = f"L{lvl}_case{case_nbr}"
+    comparison_data = {}
 
+    for representation, settings in representation_settings.items():
+        ibvs_infos_path = os.path.join(
+            parent_case_path,
+            f"level_{lvl}",
+            f"case_{case_nbr}_{settings['folder_suffix']}",
+            settings["filename"],
+        )
 
+        if not os.path.isfile(ibvs_infos_path):
+            print(
+                f"[skip] {tag}: {representation} IBVS file not found: "
+                f"{ibvs_infos_path}"
+            )
+            return
 
+        ibvs_infos = np.load(ibvs_infos_path, allow_pickle=True).item()
+
+        # Init entries are [error, condition, velocity, matches, pose].
+        # Add the missing pose_error slot to match the regular layout.
+        if representation == "No refinement":
+            normalized_infos = {}
+
+            for iteration, info in ibvs_infos.items():
+                info = list(info)
+
+                if len(info) == 5:
+                    error, cond_nbr, velocity, matches, pose = info
+                    info = [error, None, cond_nbr, velocity, matches, pose]
+                elif len(info) != 6:
+                    print(
+                        f"[skip] {tag}: unexpected No refinement entry "
+                        f"length at iteration {iteration}: {len(info)}"
+                    )
+                    return
+
+                normalized_infos[iteration] = info
+
+            ibvs_infos = normalized_infos
+
+        iterations, errors_2d, velocities = extract_2d_errors_and_velocities(
+            ibvs_infos
+        )
+
+        comparison_data[representation] = {
+            "iterations": np.asarray(iterations),
+            "errors_2d": np.asarray(errors_2d),
+            "velocities": np.asarray(velocities),
+        }
+
+    comparison_dir = os.path.join(
+        parent_case_path, "represenations_comparison"
+    )
+    os.makedirs(comparison_dir, exist_ok=True)
+
+    # Compare each 2D-error curve with the 3DGS curve.
+    gs_data = comparison_data["3DGS"]
+
+    for representation, data in comparison_data.items():
+        if representation == "3DGS":
+            continue
+
+        first_difference, difference_value = find_first_curve_difference(
+            gs_data["iterations"],
+            gs_data["errors_2d"],
+            data["iterations"],
+            data["errors_2d"],
+            tolerance=1e-8,
+        )
+
+        if first_difference is None:
+            print(
+                f"{tag}: {representation} and 3DGS 2D-error curves "
+                "are identical over all common iterations."
+            )
+        else:
+            print(
+                f"{tag}: {representation} first differs from 3DGS at "
+                f"iteration {first_difference}; "
+                f"absolute difference = {difference_value:.12e}"
+            )
+
+    # Shared x range over all 4 representations (fixed if given as a parameter)
+    if xlim is not None:
+        X_MIN, X_MAX = float(xlim[0]), float(xlim[1])
+    else:
+        all_iterations = np.concatenate(
+            [d["iterations"] for d in comparison_data.values()]
+        )
+        X_MIN = float(np.min(all_iterations))
+        X_MAX = float(np.max(all_iterations))
+        if X_MIN == X_MAX:
+            X_MAX = X_MIN + 1
+
+    # Save the 2D feature-error comparison.
+    plt.figure(figsize=(10, 6))
+
+    for representation, data in comparison_data.items():
+        plt.plot(
+            data["iterations"],
+            data["errors_2d"],
+            label=representation,
+            linewidth=1.1,
+            alpha=0.9,
+        )
+
+    plt.xlim(X_MIN, X_MAX)
+    plt.xlabel("IBVS iteration")
+    plt.ylabel("2D feature error")
+    plt.title(f"{tag}: 2D feature error")
+    plt.grid(True, linestyle="--", alpha=0.35)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(
+        os.path.join(comparison_dir, f"{file_prefix}_2d_comparison.png"),
+        dpi=300,
+        bbox_inches="tight",
+    )
+    plt.close()
+
+    # One color per velocity component.
+    linear_components = [
+        (0, r"$v_x$", "tab:blue"),
+        (1, r"$v_y$", "tab:orange"),
+        (2, r"$v_z$", "tab:green"),
+    ]
+    angular_components = [
+        (3, r"$\omega_x$", "tab:red"),
+        (4, r"$\omega_y$", "tab:purple"),
+        (5, r"$\omega_z$", "tab:brown"),
+    ]
+
+    def shared_ylim(component_indices, q=99.5, margin=0.15):
+        # Symmetric range from a high percentile of |v|, so a few spikes
+        # don't flatten the converged part of the curves.
+        # Spikes beyond the range are clipped at the plot edge.
+        values = np.concatenate(
+            [
+                np.asarray(d["velocities"])[:, component_indices].ravel()
+                for d in comparison_data.values()
+            ]
+        )
+        bound = float(np.nanpercentile(np.abs(values), q)) * (1 + margin)
+        if not np.isfinite(bound) or bound == 0:
+            bound = 1.0
+        return -bound, bound
+
+    # Fixed y-ranges, identical for all subplots of the same kind.
+    # Given as parameters, or derived once from all four representations.
+    LINEAR_YLIM = (
+        tuple(linear_ylim) if linear_ylim is not None else shared_ylim([0, 1, 2])
+    )
+    ANGULAR_YLIM = (
+        tuple(angular_ylim) if angular_ylim is not None else shared_ylim([3, 4, 5])
+    )
+
+    # Each representation's linear and angular subplots are grouped together.
+    # A narrow spacer column separates the two representation boxes of a row.
+    figure = plt.figure(figsize=(22, 11))
+    grid = figure.add_gridspec(
+        nrows=2,
+        ncols=5,
+        width_ratios=[1, 1, 0.02, 1, 1],
+        left=0.05,
+        right=0.985,
+        bottom=0.09,
+        top=0.86,
+        wspace=0.25,
+        hspace=0.55,
+    )
+
+    subplot_positions = {
+        "No refinement": (0, 0),
+        "3DGS": (0, 3),
+        "Mesh": (1, 0),
+        "Cloud": (1, 3),
+    }
+    display_names = {
+        "No refinement": "No refinement",
+        "3DGS": "3DGS",
+        "Mesh": "Mesh",
+        "Cloud": "Cloud",
+    }
+
+    axes_by_representation = {}
+
+    for representation, (row, first_col) in subplot_positions.items():
+        data = comparison_data[representation]
+        iterations = data["iterations"]
+        velocities = data["velocities"]
+
+        linear_axis = figure.add_subplot(grid[row, first_col])
+        angular_axis = figure.add_subplot(grid[row, first_col + 1])
+        axes_by_representation[representation] = (linear_axis, angular_axis)
+
+        for component_index, label, color in linear_components:
+            linear_axis.plot(
+                iterations,
+                velocities[:, component_index],
+                label=label,
+                color=color,
+                linewidth=0.9,
+                alpha=0.9,
+            )
+
+        for component_index, label, color in angular_components:
+            angular_axis.plot(
+                iterations,
+                velocities[:, component_index],
+                label=label,
+                color=color,
+                linewidth=0.9,
+                alpha=0.9,
+            )
+
+        linear_axis.set_ylim(*LINEAR_YLIM)
+        angular_axis.set_ylim(*ANGULAR_YLIM)
+
+        linear_axis.set_title("Linear velocities", fontsize=11, pad=6)
+        angular_axis.set_title("Angular velocities", fontsize=11, pad=6)
+
+        for axis in (linear_axis, angular_axis):
+            axis.axhline(
+                y=0.0,
+                color="black",
+                linestyle=":",
+                linewidth=0.7,
+                alpha=0.7,
+            )
+            # Mark where this representation's IBVS run ended
+            # (not drawn if it falls outside the fixed x range).
+            axis.axvline(
+                float(np.max(iterations)),
+                color="gray",
+                linestyle="--",
+                linewidth=0.8,
+                alpha=0.8,
+            )
+            axis.grid(True, linestyle="--", alpha=0.3)
+            axis.legend(fontsize=8)
+            axis.set_xlabel("IBVS iteration")
+
+            # Same x range in all subplots.
+            axis.set_xlim(X_MIN, X_MAX)
+
+    # Draw once so tick labels, axis labels and titles have real extents.
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    to_figure = figure.transFigure.inverted()
+
+    pad = 0.010          # padding around the content inside the box
+    label_space = 0.035  # room at the top of the box for the representation name
+
+    for representation, (linear_axis, angular_axis) in axes_by_representation.items():
+        # Tight boxes include ticks, tick labels, axis labels and titles.
+        boxes = [
+            axis.get_tightbbox(renderer).transformed(to_figure)
+            for axis in (linear_axis, angular_axis)
+        ]
+
+        box_left = min(b.x0 for b in boxes) - pad
+        box_right = max(b.x1 for b in boxes) + pad
+        box_bottom = min(b.y0 for b in boxes) - pad
+        box_top = max(b.y1 for b in boxes) + pad + label_space
+
+        figure.add_artist(
+            Rectangle(
+                (box_left, box_bottom),
+                box_right - box_left,
+                box_top - box_bottom,
+                transform=figure.transFigure,
+                fill=False,
+                edgecolor="black",
+                linewidth=1.2,
+            )
+        )
+        figure.text(
+            (box_left + box_right) / 2,
+            box_top - label_space / 2 - pad / 2,
+            display_names[representation],
+            ha="center",
+            va="center",
+            fontsize=13,
+            fontweight="bold",
+        )
+
+    # No overall title.
+    figure.savefig(
+        os.path.join(
+            comparison_dir,
+            f"{file_prefix}_velocities_4_representations.png",
+        ),
+        dpi=300,
+        bbox_inches="tight",
+    )
+    plt.close(figure)
+
+    print(f"Representation comparison plots saved to: {comparison_dir}")
+    
 
 
 
@@ -2081,6 +2538,8 @@ def _write_result_group(file, title, group, metrics_list):
             file.write(f"{key}_median = {median:.3f}\n")
 
 
+from pathlib import Path
+
 
 def compute_final_results(
     base_dir,
@@ -2091,14 +2550,35 @@ def compute_final_results(
     variants,
     metrics_list=METRICS,
     out_dir=None,
+    ignore_specific_cases=False,
 ):
     base_dir = Path(base_dir)
     out_dir = Path(out_dir) if out_dir else base_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    excluded_cases = {
+        ("livingroom", 4, 1),
+        ("livingroom", 4, 2),
+        ("thehouse", 3, 2),
+        ("thehouse", 4, 2),
+    }
+
     for variant in variants:
+        # Init has no timing information.
+        variant_metrics = [
+            key
+            for key in metrics_list
+            if not (
+                variant.casefold() == "init"
+                and any(
+                    word in key.casefold()
+                    for word in ("time", "duration", "elapsed")
+                )
+            )
+        ]
+
         level_groups = {
-            lvl: _new_result_group(metrics_list)
+            lvl: _new_result_group(variant_metrics)
             for lvl in levels
         }
 
@@ -2117,37 +2597,69 @@ def compute_final_results(
                             / f"level_{lvl}"
                             / f"case_{case_nbr}_{variant}"
                         )
-                        results_dir = case_path / "results2"
+
+                        case_id = (
+                            scene_name.casefold(),
+                            int(lvl),
+                            int(case_nbr),
+                        )
+
+                        if (
+                            ignore_specific_cases
+                            and case_id in excluded_cases
+                        ):
+                            print(f"[ignore] excluded case: {case_path}")
+                            continue
 
                         if not case_path.is_dir():
                             print(f"[ignore] missing case: {case_path}")
                             continue
 
+                        results_dir = case_path / "results2"
                         if not results_dir.is_dir():
-                            print(f"[ignore] missing results folder: {results_dir}")
+                            results_dir = case_path / "results"
+
+                        if not results_dir.is_dir():
+                            print(
+                                f"[ignore] missing results folder: "
+                                f"{results_dir}"
+                            )
                             continue
 
-                        entries = list(results_dir.iterdir())
+                        # errors.txt has no effect on classification.
+                        entries = [
+                            entry
+                            for entry in results_dir.iterdir()
+                            if entry.name != "errors.txt"
+                        ]
 
                         if not entries:
-                            print(f"[ignore] empty results folder: {results_dir}")
+                            print(
+                                f"[ignore] empty results folder: "
+                                f"{results_dir}"
+                            )
                             continue
 
                         results_txt = results_dir / "results.txt"
 
-                        # Only results.txt means the case failed.
+                        # Only results.txt (ignoring errors.txt) means failed.
                         if (
                             len(entries) == 1
                             and entries[0].is_file()
                             and entries[0].name == "results.txt"
                         ):
                             level_groups[lvl]["failed"] += 1
-                            print(f"[failed] {scene_name} L{lvl} case{case_nbr} {variant}")
+                            print(
+                                f"[failed] {scene_name} L{lvl} "
+                                f"case{case_nbr} {variant}"
+                            )
                             continue
 
-                        # Any other nonempty results folder means the case converged.
                         level_groups[lvl]["converged"] += 1
-                        print(f"[converged] {scene_name} L{lvl} case{case_nbr} {variant}")
+                        print(
+                            f"[converged] {scene_name} L{lvl} "
+                            f"case{case_nbr} {variant}"
+                        )
 
                         if not results_txt.is_file():
                             print(f"[skip metrics] missing {results_txt}")
@@ -2155,43 +2667,52 @@ def compute_final_results(
 
                         case_metrics = load_results(
                             results_txt,
-                            metrics_list=metrics_list,
+                            metrics_list=variant_metrics,
                         )
 
-                        for key, value in case_metrics.items():
-                            level_groups[lvl]["metrics"][key].append(value)
+                        for key in variant_metrics:
+                            if key in case_metrics:
+                                level_groups[lvl]["metrics"][key].append(
+                                    case_metrics[key]
+                                )
 
-        # Combine level counts and metric values for the all-level summary.
-        all_levels = _new_result_group(metrics_list)
+        # Combine all included levels.
+        all_levels = _new_result_group(variant_metrics)
 
         for lvl in levels:
             group = level_groups[lvl]
             all_levels["converged"] += group["converged"]
             all_levels["failed"] += group["failed"]
 
-            for key in metrics_list:
-                all_levels["metrics"][key].extend(group["metrics"][key])
+            for key in variant_metrics:
+                all_levels["metrics"][key].extend(
+                    group["metrics"][key]
+                )
 
         out_path = out_dir / f"{variant}_results.txt"
 
         with open(out_path, "w") as file:
             file.write(
-                f"============== {variant.upper()} RESULTS: ALL SCENES ==============\n"
+                f"============== {variant.upper()} RESULTS: "
+                f"ALL SCENES ==============\n"
             )
+
             _write_result_group(
                 file,
                 "all levels",
                 all_levels,
-                metrics_list,
+                variant_metrics,
             )
 
             for lvl in levels:
-                file.write(f"\n\n============== LEVEL {lvl} ==============\n")
+                file.write(
+                    f"\n\n============== LEVEL {lvl} ==============\n"
+                )
                 _write_result_group(
                     file,
                     f"level_{lvl}",
                     level_groups[lvl],
-                    metrics_list,
+                    variant_metrics,
                 )
 
         print(
@@ -2199,9 +2720,6 @@ def compute_final_results(
             f"{all_levels['converged']} converged, "
             f"{all_levels['failed']} failed -> {out_path}"
         )
-
-
-
 
 
 
@@ -2306,6 +2824,240 @@ def save_gs_init_comparison(
     return output_path
 
 
+def save_mesh_cloud_comparison(
+    base_dir,
+    scene_names,
+    parent_case_nbrs,
+    levels,
+    test_nbrs,
+    filename="mesh_cloud_comparison.txt",
+):
+    from pathlib import Path
+
+    base_dir = Path(base_dir)
+    output_path = base_dir / filename
+
+    metrics = {
+        "R_error": "R_diff_last_itr_deg",
+        "t_error": "t_diff_last_itr_norm",
+        "cond_nbr": "avrg_condit_nbr",
+        "ibvs_itrs": "total_nbr_itrs",
+    }
+
+    def read_metrics(results_path):
+        if not results_path.is_file():
+            print(f"[missing] {results_path}")
+            return {}
+
+        values = {}
+        for line in results_path.read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key.strip()] = value.strip()
+
+        for key in metrics.values():
+            if key not in values:
+                print(f"[missing metric] {key}: {results_path}")
+
+        return values
+
+    def format_value(value, label):
+        if value is None:
+            return "N/A"
+        try:
+            number = float(value)
+            return f"{number:.0f}" if label == "ibvs_itrs" else f"{number:.6f}"
+        except ValueError:
+            return value
+
+    width = 36
+    separator = "-" * (2 * width + 3)
+    count = 0
+
+    with output_path.open("w") as file:
+        file.write(f"{'Mesh':<{width}} | {'Cloud':<{width}}\n")
+        file.write(separator + "\n")
+
+        for scene_name in scene_names:
+            for parent_nbr in parent_case_nbrs:
+                parent_path = base_dir / scene_name / f"{scene_name}_case{parent_nbr}"
+
+                for level in levels:
+                    for case_nbr in test_nbrs:
+                        level_path = parent_path / f"level_{level}"
+                        mesh_path = level_path / f"case_{case_nbr}_mesh"
+                        cloud_path = level_path / f"case_{case_nbr}_cloud"
+
+                        if not mesh_path.is_dir() and not cloud_path.is_dir():
+                            print(
+                                f"[skip] neither variant exists: "
+                                f"{scene_name} case{parent_nbr} L{level} test{case_nbr}"
+                            )
+                            continue
+
+                        mesh_values = read_metrics(mesh_path / "results2" / "results.txt")
+                        cloud_values = read_metrics(cloud_path / "results2" / "results.txt")
+
+                        count += 1
+                        title = f"{count}. {scene_name} case{parent_nbr} L{level} test{case_nbr}"
+                        file.write(f"\n{title}\n")
+
+                        for label, key in metrics.items():
+                            mesh_cell = f"{label} = {format_value(mesh_values.get(key), label)}"
+                            cloud_cell = f"{label} = {format_value(cloud_values.get(key), label)}"
+                            file.write(f"{mesh_cell:<{width}} | {cloud_cell:<{width}}\n")
+
+                        file.write(separator + "\n")
+
+    print(f"[saved] {count} cases -> {output_path}")
+    return output_path
+
+
+
+
+
+
+
+
+
+
+def check_case_errors(
+    base_dir,
+    scene_names,
+    parent_case_nbrs,
+    levels,
+    test_nbrs,
+    variants,
+    R_err_tresh,
+    t_err_tresh,
+    metrics_list=METRICS,
+    out_dir=None,
+):
+    base_dir = Path(base_dir)
+
+    # Always load these two metrics, regardless of metrics_list.
+    error_metrics = [
+        "R_diff_last_itr_deg",
+        "t_diff_last_itr_norm",
+    ]
+
+    for variant in variants:
+        for scene_name in scene_names:
+            for parent_nbr in parent_case_nbrs:
+                parent_case_path = (
+                    base_dir
+                    / scene_name
+                    / f"{scene_name}_case{parent_nbr}"
+                )
+
+                for lvl in levels:
+                    for case_nbr in test_nbrs:
+                        case_path = (
+                            parent_case_path
+                            / f"level_{lvl}"
+                            / f"case_{case_nbr}_{variant}"
+                        )
+
+                        if not case_path.is_dir():
+                            continue
+
+                        results_dir = case_path / "results2"
+                        if not results_dir.is_dir():
+                            results_dir = case_path / "results"
+
+                        results_txt = results_dir / "results.txt"
+                        if not results_txt.is_file():
+                            continue
+
+                        case_metrics = load_results(
+                            results_txt,
+                            metrics_list=error_metrics,
+                        )
+
+                        R = case_metrics.get("R_diff_last_itr_deg")
+                        t = case_metrics.get("t_diff_last_itr_norm")
+
+                        if R is None or t is None:
+                            print(f"[skip] missing R or t: {results_txt.resolve()}")
+                            continue
+
+                        if R > R_err_tresh or t > t_err_tresh:
+                            print(
+                                f"{results_txt.resolve()}\n"
+                                f"    R = {R:.6f} deg | t = {t:.6f}"
+                            )
+
+
+
+
+def check_case_ibvs_errors(
+    base_dir,
+    scene_names,
+    parent_case_nbrs,
+    levels,
+    test_nbrs,
+    variants,
+    ibvs_err_tresh,
+    ibvs_infos_filename="ibvs_infos.npy",
+):
+    base_dir = Path(base_dir)
+    matching_cases = []
+
+    for variant in variants:
+        for scene_name in scene_names:
+            for parent_nbr in parent_case_nbrs:
+                parent_case_path = (
+                    base_dir
+                    / scene_name
+                    / f"{scene_name}_case{parent_nbr}"
+                )
+
+                for lvl in levels:
+                    for case_nbr in test_nbrs:
+                        case_path = (
+                            parent_case_path
+                            / f"level_{lvl}"
+                            / f"case_{case_nbr}_{variant}"
+                        )
+
+                        if not case_path.is_dir():
+                            continue
+
+                        results_dir = case_path
+
+                        infos_path = results_dir / ibvs_infos_filename
+
+                        if not infos_path.is_file():
+                            print(f"[skip] missing: {infos_path.resolve()}")
+                            continue
+
+                        ibvs_infos_storage = np.load(
+                            infos_path,
+                            allow_pickle=True,
+                        ).item()
+
+                        if not ibvs_infos_storage:
+                            print(f"[skip] empty storage: {infos_path.resolve()}")
+                            continue
+
+                        # Find the last iteration numerically.
+                        last_iteration = max(ibvs_infos_storage, key=int)
+
+                        # ibvs_infos[0] is pxl_error.
+                        final_ibvs_error = float(
+                            ibvs_infos_storage[last_iteration][0]
+                        )
+
+                        if not (final_ibvs_error < ibvs_err_tresh):
+                            full_path = str(case_path.resolve())
+                            matching_cases.append(full_path)
+
+                            print(
+                                f"{full_path}\n"
+                                f"    final IBVS 2D error = "
+                                f"{final_ibvs_error:.6f}"
+                            )
+
 
 
 
@@ -2326,13 +3078,14 @@ def main():
 
     SCENE_NAMES = ["playroom", "livingroom", "thehouse"] 
     PARENT_CASE_NBRS = [1]      # the 'scene_name'_case1 / case2 / case3 folders
-    LEVELS = [4]
-    TEST_NBRS = [1, 4, 6, 12, 18, 19, 21, 25, 31, 32, 34, 38, 42, 46, 49]
-    VARIANTS = ["cloud", "mesh"] 
+    LEVELS = [1, 2, 3]
+    TEST_NBRS = [1, 2]
+    #TEST_NBRS = [1, 4, 6, 12, 18, 19, 21, 25, 31, 32, 34, 38, 42, 46, 49]
+    VARIANTS = ["init", "gs", "mesh", "cloud"] 
 
 
     """
-    save_gs_init_comparison(
+    save_mesh_cloud_comparison(
         BASE_DIR,
         SCENE_NAMES,
         PARENT_CASE_NBRS,
@@ -2343,7 +3096,7 @@ def main():
 
 
     # IBVS nd des img results for each case_______________________________________________________
-    #"""
+    """
     for scene_name in SCENE_NAMES:
         for parent_nbr in PARENT_CASE_NBRS:
             parent_case_path = BASE_DIR / scene_name / f"{scene_name}_case{parent_nbr}"
@@ -2364,24 +3117,16 @@ def main():
 
                         process_case(str(case_path), scene_name, case_nbr, variant=variant, level=lvl, parent_case=parent_nbr)    
     return
-    #"""
-
-
-
-    # IBVS nd des img results for all cases_______________________________________________________
-
     """
-    # final results, one txt per representation
-    compute_semi_final_results(BASE_DIR, SCENE_NAMES, PARENT_CASE_NBRS, LEVELS, TEST_NBRS, VARIANTS)
-    
-    #return
-    """
+
+
+
 
 
 
     # Compa results for the 3 representations_________________________________________________________
 
-    """
+    #"""
     # Cloud/Mesh/3DGS comparison plots
     for scene_name in SCENE_NAMES:
         for parent_nbr in PARENT_CASE_NBRS:
@@ -2393,8 +3138,8 @@ def main():
                         parent_nbr=parent_nbr,
                         lvl=lvl,
                         case_nbr=case_nbr)
-    #return            
-    """
+    return            
+    #"""
 
 
 
@@ -2434,8 +3179,7 @@ def main():
     LEVELS,
     TEST_NBRS,
     VARIANTS,
-    out_dir="/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test")
-
+    ignore_specific_cases=True)
 
 
 if __name__ == "__main__":

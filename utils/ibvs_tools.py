@@ -688,7 +688,7 @@ class IbvsTools :
 
 
     
-    def filtered_matching(self, img1, img2, max_matches, mask1=None, mask2=None, min_cossim=0.83, img1_kpts=None, img1_desc=None, img2_kpts=None, img2_desc=None, img1_dist=None, img2_dist=None) :
+    def filtered_matching(self, img1, img2, max_matches, mask1=None, mask2=None, min_cossim=0.83, img1_kpts=None, img1_desc=None, img2_kpts=None, img2_desc=None, img1_dist=None, img2_dist=None, ransac_threshold = 2.0, ransac_confidence=0.999) :
         """
         input :
         -imgs nd mask: 2d npy
@@ -711,12 +711,11 @@ class IbvsTools :
         matches_img2 = img2_kpts[idxs0].detach().cpu().numpy()
         matches_img1 = img1_kpts[idxs1].detach().cpu().numpy()
 
-        safe_indices, dist1, dist2 = self.border_safe_indices(matches_img1, matches_img2, mask1, mask2, dist1=img1_dist, dist2=img2_dist)
-        
+        safe_indices, dist1, dist2 = self.border_safe_indices(matches_img1, matches_img2, mask1, mask2, dist1=img1_dist, dist2=img2_dist)   
         matches_img2 = matches_img2[safe_indices]
         matches_img1 = matches_img1[safe_indices]
 
-        matches_img2, matches_img1 = self.filter_matches_ransac(matches_img2, matches_img1, ransac_threshold=2.0, confidence=0.999)
+        matches_img2, matches_img1 = self.filter_matches_ransac(matches_img2, matches_img1, ransac_threshold=ransac_threshold, confidence=ransac_confidence)
         
         matches_img2, matches_img1 = IbvsTools.select_distributed_matches(matches_img2, matches_img1, self.CAM_W, self.CAM_H, top_x=max_matches)
 

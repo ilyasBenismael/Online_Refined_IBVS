@@ -45,19 +45,19 @@ from modules.xfeat import XFeat
 
 # Main params
 
-"""
+#"""
 scene_name = "playroom"
 case_nbr = 1
 CAM_W, CAM_H = 1264, 832
 init_img_gs1_name = init_img_name_sfm1 = "DSC05576.jpg"
-"""
-
 #"""
+
+"""
 scene_name = "livingroom"
 case_nbr = 1
 CAM_W, CAM_H = 1557, 1038
 init_img_gs1_name = init_img_name_sfm1 = "DSCF4956.JPG"
-#"""
+"""
 
 """
 scene_name = "thehouse"
@@ -146,7 +146,7 @@ def get_xfeat_model():
 
 
 
-def get_xfeat_kpts(img, xfeat_model, max_kpts=1000) :
+def get_xfeat_kpts(img, xfeat_model, max_kpts=99999) :
     tensor = torch.from_numpy(img).permute(2, 0, 1).float() / 255.0
     tensor = tensor.unsqueeze(0)  # (1,3,H,W)
     out = xfeat_model.detectAndCompute(tensor, top_k=max_kpts)[0]
@@ -418,22 +418,10 @@ def type_configs_on_txt(config_txt_path):
 
 
 
-def get_matched_features(kpts_img1, desc_img1, kpts_img2, desc_img2, fx_gs1, fy_gs1, nbr_matches) :
-
-    idxs0, idxs1 = xfeat.match(desc_img1, desc_img2, min_cossim=0.85)
+def get_matched_features(kpts_img1, desc_img1, kpts_img2, desc_img2) :
+    idxs0, idxs1 = xfeat.match(desc_img1, desc_img2)
     matches_img1 = kpts_img1[idxs0].detach().cpu().numpy()
-    matches_img2 = kpts_img2[idxs1].detach().cpu().numpy()
-
-    ibvs_tools = IbvsTools(CAM_W, CAM_H, fx_gs1, fy_gs1)
-    matches_img1, matches_img2 = ibvs_tools.filter_matches_ransac(matches_img1, matches_img2, ransac_threshold=2.0, confidence=0.999)
-
-    matches_img1, matches_img2 = IbvsTools.select_distributed_matches(
-        matches_img1,
-        matches_img2,
-        CAM_W,
-        CAM_H,
-        top_x=nbr_matches)
-    
+    matches_img2 = kpts_img2[idxs1].detach().cpu().numpy()    
     return matches_img1, matches_img2
 
 
@@ -1565,23 +1553,23 @@ def prepare_test_case(des_img_path, case_test_path):
 
     # Copy and rename files.
     shutil.copy2(
-        des0_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des0.png",
+        #des0_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des0.png",
         desired_imgs_path / "des0.png")
 
     shutil.copy2(
-        mask_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des_masks.npy",
+        #mask_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des_masks.npy",
         desired_imgs_path / "des_masks.npy")
 
     shutil.copy2(
-        pose_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/init_des_trans.npy",
+        #pose_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/init_des_trans.npy",
         new_case_path / "init_des_trans.npy")
 
     shutil.copy2(
-        gt_des_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/gt_des.png",
+        #gt_des_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/gt_des.png",
         desired_imgs_path / "gt_des.png")
     
 
@@ -1665,7 +1653,7 @@ def save_case_error(case_path, source, error_text):
 
 
 
-
+"""
 
 def testing_gs_pose_refinement() :
 
@@ -1778,6 +1766,263 @@ def testing_gs_pose_refinement() :
     des_render, _ = GaussiansHandling.render_gs_pic(*gaussians0, des_img_pose, moge_intrins_gs, CAM_W, CAM_H)
     ImageHandling.save_img(des_render, f"des_render_after", test_path)
 
+"""
+
+
+
+
+
+
+def testing_des_dense_matching(test_path, ibvs_tools : IbvsTools, moge_model, max_matches = 9999, cossim_thresh = 0.83) :
+
+    keyframes_path = f"{test_path}/keyframes"
+    test_matches_path = f"{test_path}/test_matches"
+    xfeat_model = get_xfeat_model()
+    keyframe_names = ["init_img", "keyframe2", "keyframe14"]
+    init_des = ImageHandling.load_np_img(f"{test_path}/desired_imgs/des0.png")
+    init_img = ImageHandling.load_np_img(f"{keyframes_path}/init_img.png")
+
+    for kf_name in keyframe_names :
+        keyframe = ImageHandling.load_np_img(f"{keyframes_path}/{kf_name}")
+
+        """
+        init_kpts, init_desc = get_xfeat_kpts(init_img, xfeat_model)
+        des_kpts, des_desc = get_xfeat_kpts(init_des, xfeat_model)
+        kf_kpts, kf_desc = get_xfeat_kpts(keyframe, xfeat_model)
+
+        idxs_init, idxs_kf_init = xfeat.match(init_desc, kf_desc, min_cossim=cossim_thresh)
+        matches_init = init_kpts[idxs_init].detach().cpu().numpy()
+        matches_init = matches_init[:max_matches:]
+        matches_kf_init = kf_kpts[idxs_kf_init].detach().cpu().numpy()
+        matches_kf_init = matches_kf_init[:max_matches:]
+
+        idxs_des, idxs_kf_des = xfeat.match(des_desc, kf_desc, min_cossim=cossim_thresh)
+        matches_des = des_kpts[idxs_des].detach().cpu().numpy()
+        matches_des= matches_des[:max_matches:]
+        matches_kf_des = kf_kpts[idxs_kf_des].detach().cpu().numpy()
+        matches_kf_des = matches_kf_des[:max_matches:]
+        """
+
+        matches_init, matches_kf_init, _, _ = ibvs_tools.filtered_matching(init_img, keyframe, max_matches=max_matches, min_cossim=cossim_thresh)
+        matches_des, matches_kf_des, _, _ = ibvs_tools.filtered_matching(init_des, keyframe, max_matches=max_matches, min_cossim=cossim_thresh)
+        
+        init_kf_matches_img = ImageHandling.draw_matches(matches_init, matches_kf_init, init_img, keyframe)
+        des_kf_matches_img = ImageHandling.draw_matches(matches_des, matches_kf_des, init_des, keyframe)
+        
+        ImageHandling.save_img(init_kf_matches_img, f"{test_matches_path}/init_{kf_name}", test_matches_path)
+        ImageHandling.save_img(des_kf_matches_img, f"{test_matches_path}/des_{kf_name}", test_matches_path)
+
+
+
+
+
+
+
+
+def testing_des_dense_matching_seq(
+    test_path,
+    ibvs_tools: IbvsTools,
+    moge_model,
+    max_matches=99999,
+    cossim_thresh=0.83):
+
+    test_path = Path(test_path)
+    keyframes_path = test_path / "keyframes"
+    test_matches_path = test_path / "test_matches"
+    test_matches_path.mkdir(parents=True, exist_ok=True)
+
+    # Find and numerically sort the keyframes.
+    keyframe_paths = []
+    for path in keyframes_path.iterdir():
+        match = re.fullmatch(r"keyframe(\d+)", path.stem)
+        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg"} and match:
+            keyframe_paths.append((int(match.group(1)), path))
+
+    keyframe_paths.sort(key=lambda item: item[0])
+
+    if not keyframe_paths:
+        print(f"[skip] No keyframes found in {keyframes_path}")
+        return
+
+    image_paths = (
+        [keyframes_path / "init_img.png"]
+        + [path for _, path in keyframe_paths]
+        + [test_path / "desired_imgs" / "des0.png"])
+
+    for path in image_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing image: {path}")
+
+    previous_path = image_paths[0]
+    previous_img = ImageHandling.load_np_img(str(previous_path))
+
+    for current_path in image_paths[1:]:
+        current_img = ImageHandling.load_np_img(str(current_path))
+        pair_name = f"{previous_path.stem}_to_{current_path.stem}"
+
+        matches_previous, matches_current, _, _ = ibvs_tools.filtered_matching(
+            previous_img,
+            current_img,
+            max_matches=max_matches,
+            min_cossim=cossim_thresh)
+        print(f"[{pair_name}] {len(matches_previous)} matches")
+
+        matches_img = ImageHandling.draw_matches(
+            matches_previous,
+            matches_current,
+            previous_img,
+            current_img)
+
+        ImageHandling.save_img(
+            matches_img,
+            str(test_matches_path / pair_name),
+            str(test_matches_path))
+
+        previous_path = current_path
+        previous_img = current_img
+
+
+
+def draw_I0_des0_reprojections(
+    init_img,
+    des_img,
+    moge_mask_init,
+    reprojections,
+    max_matches=40,
+):
+    mask = np.asarray(moge_mask_init, dtype=bool)
+
+    if mask.shape != init_img.shape[:2]:
+        raise ValueError("moge_mask_init must match the initial image size.")
+
+    # Same ordering as points.reshape(-1, 3)[mask.reshape(-1)].
+    v_init, u_init = np.nonzero(mask)
+    pixels_init = np.column_stack((u_init, v_init))
+
+    if len(pixels_init) != len(reprojections):
+        raise ValueError("Mask point count and reprojections length differ.")
+
+    valid_indices = np.array(
+        [i for i, pixel in enumerate(reprojections) if pixel is not None],
+        dtype=np.int64,
+    )
+
+    # Keep only a small, reproducible random sample for visualization.
+    if len(valid_indices) > max_matches:
+        rng = np.random.default_rng(0)
+        valid_indices = rng.choice(
+            valid_indices, size=max_matches, replace=False
+        )
+
+    matches_init = pixels_init[valid_indices]
+    matches_des = np.asarray(
+        [reprojections[i] for i in valid_indices],
+        dtype=np.int64,
+    ).reshape(-1, 2)
+
+    print(f"Drawing {len(matches_init)} reprojection matches")
+
+    return ImageHandling.draw_matches(
+        matches_init,
+        matches_des,
+        init_img,
+        des_img,
+    )
+
+
+
+
+def matching_I0_to_des0(points_init, Td, depth_map, fx, fy, cx, cy, point_size=5, depth_tolerance_abs=0.005, depth_tolerance_rel=0.002):
+    
+    points = np.asarray(points_init, dtype=np.float64).reshape(-1, 3)
+    Td = np.asarray(Td, dtype=np.float64)
+    depth = np.asarray(depth_map)
+    height, width = depth.shape
+    pixels = [None] * len(points)
+
+    # Td is camera-to-world: transform cloud points into the desired camera.
+    T_cw = np.linalg.inv(Td)
+    points_des = points @ T_cw[:3, :3].T + T_cw[:3, 3]
+
+    valid = np.isfinite(points_des).all(axis=1) & (points_des[:, 2] > 0)
+    indices = np.flatnonzero(valid)
+    xyz = points_des[indices]
+    radius = point_size // 2
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        u = fx * xyz[:, 0] / xyz[:, 2] + cx
+        v = fy * xyz[:, 1] / xyz[:, 2] + cy
+
+    # Include points just outside the image if their footprints reach inside.
+    possible = (
+        np.isfinite(u) & np.isfinite(v)
+        & (u >= -radius - 1) & (u < width + radius + 1)
+        & (v >= -radius - 1) & (v < height + radius + 1)
+    )
+    indices = indices[possible]
+    u = np.rint(u[possible]).astype(np.int64)
+    v = np.rint(v[possible]).astype(np.int64)
+    z = points_des[indices, 2]
+
+    depth_buffer = np.full(height * width, np.inf)
+    owner = np.full(height * width, len(points), dtype=np.int64)
+
+    offsets = [
+        (dx, dy)
+        for dy in range(-radius, radius + 1)
+        for dx in range(-radius, radius + 1)
+    ]
+
+    # Find the nearest depth at every pixel covered by the footprints.
+    for dx, dy in offsets:
+        px, py = u + dx, v + dy
+        inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+        ids = py[inside] * width + px[inside]
+        np.minimum.at(depth_buffer, ids, z[inside])
+
+    # Record the winning point index; equal-depth ties use the smaller index.
+    for dx, dy in offsets:
+        px, py = u + dx, v + dy
+        inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+        ids = py[inside] * width + px[inside]
+        nearest = z[inside] == depth_buffer[ids]
+        np.minimum.at(owner, ids[nearest], indices[inside][nearest])
+
+    # A matching correspondence is valid only at its own visible center.
+    inside = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    center_indices = indices[inside]
+    center_u, center_v = u[inside], v[inside]
+
+    center_depth = points_des[center_indices, 2]
+    nearest_depth = depth_buffer[center_v * width + center_u]
+    tolerance = (depth_tolerance_abs + depth_tolerance_rel * nearest_depth)
+    visible = (center_depth - nearest_depth) <= tolerance
+
+
+    for index, px, py in zip(center_indices[visible], center_u[visible], center_v[visible]):
+        pixels[int(index)] = (int(px), int(py))
+
+    owner[owner == len(points)] = -1
+    point_id_map = owner.reshape(height, width)
+
+    return pixels, point_id_map
+
+
+
+def render_des0_from_pixels(point_id_map, colors, height, width):
+    colors = np.asarray(colors)
+    point_id_map = np.asarray(point_id_map)
+    image = np.zeros((height, width, 3), dtype=colors.dtype)
+
+    # Fill the complete visible footprints using their winning point colors.
+    valid = point_id_map >= 0
+    image[valid] = colors[point_id_map[valid]]
+
+    return image
+
+
+
+
 
 
 #______________________________________________________________________________________________________________________________________________________________________________________________________________
@@ -1786,10 +2031,6 @@ def testing_gs_pose_refinement() :
 
 def main() :
 
-    """
-    testing_gs_pose_refinement()
-    return
-    """
 
     # Load Main compos and elements _______________________________________________________________________________________  
 
@@ -1799,34 +2040,6 @@ def main() :
     gs1_recon = PosesHandling.get_recons(gs1_sfm_path)
     K_gs1 = PosesHandling.get_cam_matrix(gs1_recon)
     intrins_gs1 = GaussiansHandling.turn_cam_matrix_to_gsplat_format(K_gs1)
-
-         
-     # Improve the GT des img _____________________________________________________________________
-  
-    """
-    # Paths
-    scene_path = "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/new_tests/playroom"
-    test_path = f"{scene_path}/case_19"
-    global_gs_sfm_align_path = f"{scene_path}/gs1_sfm_aligned"
-  
-    gt_des_name = "level_4_19_des0.png"
-  
-    # Get desimg
-    des_img = ImageHandling.load_np_img(f"{test_path}/des0.png")
-    des0_mask = MyUtils.load_frst_dict_np_elmnt(f"{test_path}/des_masks.npy")
-  
-    # Gt init pose
-    global_gs_align_recons = PosesHandling.get_recons(global_gs_sfm_align_path)
-    des_gt_pose = PosesHandling.get_img_sfm_pose(global_gs_align_recons, gt_des_name)
-    
-    # optimize des0's gt pose on gs1
-    des_gt_pose, _ = PosesHandling.optimize_keyframe_pose(des_gt_pose, des_img, gaussians1, intrins_gs1, CAM_W, CAM_H, iterations=2000, ssim_weight=0.2, frame_mask=des0_mask, learning_rate=1e-4, downscale=6)
-  
-    des_render, _ = GaussiansHandling.render_gs_pic(*gaussians1, des_gt_pose, intrins_gs1, CAM_W, CAM_H)
-    ImageHandling.save_img(des_render, f"gt_des_dw_2ks", test_path)
-
-    return
-    """
     
 
     """
@@ -1836,19 +2049,11 @@ def main() :
     cy_gs1 = cy_moge = K_gs1[1, 2]   
     #"""
 
-    #"""livingroom
+    """livingroom
     fx_gs1 = fx_moge = 1586.4139278970772
     fy_gs1 = fy_moge = 1588.1052572089864
     cx_gs1 = cx_moge = 778.5
     cy_gs1 = cy_moge = 519.0
-    #"""
-
-
-    """ playroom
-    fx_gs1 = fx_moge = 727.6869659423828
-    fy_gs1 = fy_moge = 727.6869812011719
-    cx_gs1 = cx_moge = 632.0 
-    cy_gs1 = cy_moge = 416.0
     """
 
     """ thehouse
@@ -1859,12 +2064,24 @@ def main() :
     """
 
 
+    #""" playroom
+    fx_gs1 = fx_moge = 727.6869659423828
+    fy_gs1 = fy_moge = 727.6869812011719
+    cx_gs1 = cx_moge = 632.0 
+    cy_gs1 = cy_moge = 416.0
     #"""
+
+    fx_gs1 = fx_moge = 1040.0290120583456
+    fy_gs1 = fy_moge = 1040.2378644416935
+    cx_gs1 = cx_moge = 632.0 
+    cy_gs1 = cy_moge = 416.0
+
+    """
     moge_intrins  = np.array([
     [fx_gs1, 0.0, cx_gs1],
     [0.0, fy_gs1, cy_gs1],
     [0.0, 0.0, 1.0]], dtype=np.float64)
-    #"""
+    """
     
     # Get fovx
     #"""
@@ -1900,35 +2117,35 @@ def main() :
     cy_gs1 = cy_moge = moge_intrins[1, 2].item() * CAM_H
     """
     
-    """
+    #"""
     moge_intrins = np.array([
     [fx_moge, 0.0, cx_moge],
     [0.0, fy_moge, cy_moge],
     [0.0, 0.0, 1.0]], dtype=np.float64)
-    """
-    
     #"""
+    
+    """
     mesh_handling = MeshHandling(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge) 
     ibvs_tools = IbvsTools(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge)
-    #"""
-
-
-
     """
-    new_case_test_path = "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/thehouse/thehouse_case1/level_3/case_3_old/"
-    des_img = ImageHandling.load_np_img(f"{new_case_test_path}/desired_imgs/des0.png")
-    des0_ibvs_infos_npy_path = f"{new_case_test_path}/des0_ibvs_infos.npy"
-    dyna_ibvs(gaussians1, intrins_gs1, init_img_pose_gs1, des_img, des0_ibvs_infos_npy_path, f"{new_case_test_path}/des0_matches")
+
+
+    # des0 desne matching test ____________________
+    """
+    test_path= "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_25_gs"
+    init_des_pose = MyUtils.load_frst_dict_np_elmnt(f"{test_path}/init_des_trans.npy")
+    des_render, des_depth = mesh_handling.render_mesh_pic([init_moge_points_o3d], init_des_pose)
+    P0_reprojections, point_id_map = matching_I0_to_des0(masked_moge_points_cam_init, init_des_pose, des_depth, fx_moge, fy_moge, cx_moge, cy_moge, point_size=3)
+    
+    des_own_render = render_des0_from_pixels(point_id_map, masked_moge_colors_init, CAM_H, CAM_W)
+    ImageHandling.plot_2_imgs(des_render, des_own_render)
+    
+    matches_img = draw_I0_des0_reprojections(init_img, des_own_render, moge_mask_init, P0_reprojections, max_matches=100)
+    ImageHandling.plot_img(matches_img)
+
     return
     """
 
-
-    #___________ for visua 
-    """
-    surfaces= MyUtils.load_frst_dict_np_elmnt("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/other_tests/gs_init_frm_nmrls_test/livingroom/surfaces.npy")
-    mesh_handling.render_planar_structure_imgs(all_moge_points_cam_init, surfaces, visualize=True)
-    return
-    """
 
 
     # Saving init infos_______________________
@@ -2083,7 +2300,8 @@ def main() :
  
     # Prepare the case test folders for the clean desired imgs _________________________________________________________________________________
     
-    des_imgs_paths = get_lvl_des_paths(case_test_path, levels=[4], tst_nbrs=[18, 21, 32, 38])
+    des_imgs_paths = get_lvl_des_paths(case_test_path, levels=[1], tst_nbrs=[1])
+    
      
     for des_img_path in des_imgs_paths : 
 
@@ -2115,31 +2333,16 @@ def main() :
             #des_estim_img, depth = mesh_handling.render_mesh_pic([moge_points_o3d], moge_des_trans)
                 
 
-            # testing gs refi :
-            """
-            local_gaussians = GaussiansHandling.load_gaussians_from_ply("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/results/kf_15/16_gaussians.ply")
-            des0_img = ImageHandling.load_np_img(f"{des_imgs_path}/des0.png")
-            intrins_gs2 = GaussiansHandling.turn_cam_matrix_to_gsplat_format(moge_intrins)
-            des_pose_gs2 = MyUtils.load_frst_dict_np_elmnt("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/init_des_trans.npy")
-            des0_mask = MyUtils.load_frst_dict_np_elmnt("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/desired_imgs/des_masks.npy")
-            des_pose_gs2, _ = PosesHandling.optimize_keyframe_pose(des_pose_gs2, des0_img, local_gaussians, intrins_gs2, CAM_W, CAM_H, iterations=3000, frame_mask=des0_mask, downscale=1)    
-            new_des, _ = GaussiansHandling.render_gs_pic(*local_gaussians, des_pose_gs2, intrins_gs2, CAM_W, CAM_H)
-            ImageHandling.save_img(new_des, "new_des", "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/desired_imgs/")
-            return
-            """
-
             #______________________________________________________________
 
             # Get I*0 to start ibvs, init_frame for ibvs next frame selection
             des_img = ImageHandling.load_np_img(f"{des_imgs_path}/des0.png")
-            des_img_mask = MyUtils.load_frst_dict_np_elmnt(f"{des_imgs_path}/des_masks.npy")
+            #des_img_mask = MyUtils.load_frst_dict_np_elmnt(f"{des_imgs_path}/des_masks.npy")
 
             # Get init pose in gs1 for ibvs start, and des poses in gs1 for GT
             gs1_recon_align = PosesHandling.get_recons(gs1_sfm_aligned_path)
             gt_des_pose_gs1 = PosesHandling.get_img_sfm_pose(gs1_recon_align, f"level_{diff_lvl}_{case_nbr}_des0.png")
-            gt_des_img = ImageHandling.load_np_img(f"{des_imgs_path}/gt_des.png")
-            des_estim_img = ImageHandling.load_np_img("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/livingroom/livingroom_case1/level_4/case_18_gs/desired_imgs/des2.png")
-
+            #gt_des_img = ImageHandling.load_np_img(f"{des_imgs_path}/gt_des.png")
 
             # Load clouds1 infos
             """
@@ -2165,9 +2368,9 @@ def main() :
 
             # Starting the ibvs and gs loops after getting all the infos we need
             p1 = ctx.Process(target=dyna_ibvs_loop, args=(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_ply_path, init_img_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_moge, fy_moge, new_case_test_path))
-            #p2 = ctx.Process(target=local_cloud_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, masked_moge_points_cam_init, all_moge_colors_init, masked_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
+            p2 = ctx.Process(target=local_cloud_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, masked_moge_points_cam_init, all_moge_colors_init, masked_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
             #p2 = ctx.Process(target=local_mesh_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
-            p2 = ctx.Process(target=local_gs_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, normals_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
+            #p2 = ctx.Process(target=local_gs_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, normals_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
 
             p1.start()
             p2.start()
@@ -2183,7 +2386,7 @@ def main() :
                     f"GS exit code: {p2.exitcode}\n")
                 save_case_error( new_case_test_path, "main process", message)
                 print(f"Failed level {diff_lvl}, case {case_nbr}: " f"IBVS={p1.exitcode}, GS={p2.exitcode}")
-                continue
+            
             print(f"Completed level {diff_lvl}, " f"case {case_nbr} successfully")
 
 
@@ -2238,6 +2441,34 @@ def main() :
     
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -2395,4 +2626,55 @@ if __name__ == "__main__":
 
 
 
+    # ibvs on des 0 ________________________
+    """
+    new_case_test_path = "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/thehouse/thehouse_case1/level_3/case_3_old/"
+    des_img = ImageHandling.load_np_img(f"{new_case_test_path}/desired_imgs/des0.png")
+    des0_ibvs_infos_npy_path = f"{new_case_test_path}/des0_ibvs_infos.npy"
+    dyna_ibvs(gaussians1, intrins_gs1, init_img_pose_gs1, des_img, des0_ibvs_infos_npy_path, f"{new_case_test_path}/des0_matches")
+    return
+    """
 
+
+
+    # testing gs refi :
+    """
+    local_gaussians = GaussiansHandling.load_gaussians_from_ply("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/results/kf_15/16_gaussians.ply")
+    des0_img = ImageHandling.load_np_img(f"{des_imgs_path}/des0.png")
+    intrins_gs2 = GaussiansHandling.turn_cam_matrix_to_gsplat_format(moge_intrins)
+    des_pose_gs2 = MyUtils.load_frst_dict_np_elmnt("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/init_des_trans.npy")
+    des0_mask = MyUtils.load_frst_dict_np_elmnt("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/desired_imgs/des_masks.npy")
+    des_pose_gs2, _ = PosesHandling.optimize_keyframe_pose(des_pose_gs2, des0_img, local_gaussians, intrins_gs2, CAM_W, CAM_H, iterations=3000, frame_mask=des0_mask, downscale=1)    
+    new_des, _ = GaussiansHandling.render_gs_pic(*local_gaussians, des_pose_gs2, intrins_gs2, CAM_W, CAM_H)
+    ImageHandling.save_img(new_des, "new_des", "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_2/desired_imgs/")
+    return
+    """ 
+
+
+         
+     # Improve the GT des img _____________________________________________________________________
+  
+    """
+    # Paths
+    scene_path = "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/new_tests/playroom"
+    test_path = f"{scene_path}/case_19"
+    global_gs_sfm_align_path = f"{scene_path}/gs1_sfm_aligned"
+  
+    gt_des_name = "level_4_19_des0.png"
+  
+    # Get desimg
+    des_img = ImageHandling.load_np_img(f"{test_path}/des0.png")
+    des0_mask = MyUtils.load_frst_dict_np_elmnt(f"{test_path}/des_masks.npy")
+  
+    # Gt init pose
+    global_gs_align_recons = PosesHandling.get_recons(global_gs_sfm_align_path)
+    des_gt_pose = PosesHandling.get_img_sfm_pose(global_gs_align_recons, gt_des_name)
+    
+    # optimize des0's gt pose on gs1
+    des_gt_pose, _ = PosesHandling.optimize_keyframe_pose(des_gt_pose, des_img, gaussians1, intrins_gs1, CAM_W, CAM_H, iterations=2000, ssim_weight=0.2, frame_mask=des0_mask, learning_rate=1e-4, downscale=6)
+  
+    des_render, _ = GaussiansHandling.render_gs_pic(*gaussians1, des_gt_pose, intrins_gs1, CAM_W, CAM_H)
+    ImageHandling.save_img(des_render, f"gt_des_dw_2ks", test_path)
+
+    return
+    """
