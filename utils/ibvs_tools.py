@@ -159,8 +159,8 @@ class IbvsTools :
             
             if(depth_map[f[1],f[0]] == 0) :
                 depth_map[f[1],f[0]] = 0.5
-            
-            features_depth.append(depth_map[f[1],f[0]])
+
+            features_depth.append(depth_map[f[1],f[0]])        
 
         return np.array(features_depth)
 
@@ -468,8 +468,6 @@ class IbvsTools :
 
 
 
-
-
     def border_safe_indices(self, kpts_img1, kpts_img2, mask1, mask2, margin=10, dist1=None, dist2=None):
         """
         Return the indices of matches whose keypoints are safely inside
@@ -612,25 +610,31 @@ class IbvsTools :
         return num / np.maximum(den, 1e-12)
 
 
+
     @staticmethod
     def filter_matches_ransac(
             matches_cur, matches_des,
-            ransac_threshold=0.75, confidence=0.999,
-            min_matches=4, pad_factor=2.0, match_scores=None):
+            ransac_threshold=0.5, confidence=0.999,
+            min_matches=4, pad_factor=2.0, match_scores=None,
+            sampson_threshold=0.35, max_iters=1000):
+        """
+        Keep strictly filtered matches, then add rejected matches if needed
+        to reach min_matches (provided enough candidates exist).
 
+        Coordinates and thresholds are in pixels.
+        pad_factor is retained for compatibility but is not used.
+        """
         p1 = np.asarray(matches_cur, dtype=np.float32).reshape(-1, 2)
         p2 = np.asarray(matches_des, dtype=np.float32).reshape(-1, 2)
 
         if len(p1) != len(p2):
             raise ValueError("Correspondence arrays must have the same length.")
-
         if min_matches < 4:
             raise ValueError("min_matches must be at least 4.")
 
-        # Cannot return more distinct matches than the available candidates.
         target_count = min(min_matches, len(p1))
 
-        # Used only when F cannot be estimated.
+        # Fallback when geometric estimation is unavailable.
         if match_scores is not None:
             scores = np.asarray(match_scores, dtype=float).reshape(-1)
             if len(scores) != len(p1):
@@ -639,7 +643,6 @@ class IbvsTools :
             scores = np.where(np.isfinite(scores), scores, -np.inf)
             fallback_indices = np.argsort(-scores, kind="stable")[:target_count]
         else:
-            # Input order is not assumed to be confidence-sorted.
             fallback_indices = np.arange(target_count)
 
         if len(p1) < 8:
@@ -651,7 +654,7 @@ class IbvsTools :
                 method=cv2.USAC_MAGSAC,
                 ransacReprojThreshold=ransac_threshold,
                 confidence=confidence,
-                maxIters=2000
+                maxIters=max_iters,
             )
         except cv2.error:
             F, mask = None, None
@@ -663,30 +666,29 @@ class IbvsTools :
             or np.linalg.norm(F) == 0
             or mask.size != len(p1)
         ):
-            print(f"!!!! F estimation failed; returning {target_count} fallback matches")
             return p1[fallback_indices], p2[fallback_indices]
 
-        inliers = mask.ravel().astype(bool)
-        missing = target_count - int(inliers.sum())
+        # Compute squared Sampson errors once.
+        errors = IbvsTools._sampson_sq(F, p1, p2)
+        errors = np.where(np.isfinite(errors), errors, np.inf)
 
+        # Keep only matches passing BOTH MAGSAC and the strict final check.
+        inliers = mask.ravel().astype(bool)
+        inliers &= errors <= sampson_threshold ** 2
+
+        # Preserve the minimum-count fallback.
+        missing = target_count - int(inliers.sum())
         if missing > 0:
             rejected_indices = np.flatnonzero(~inliers)
-            sampson_errors = IbvsTools._sampson_sq(F, p1, p2)
-            sampson_errors = np.where(
-                np.isfinite(sampson_errors), sampson_errors, np.inf
-            )
-
-            # Add rejected matches in ascending Sampson-error order.
             ranked_indices = rejected_indices[
-                np.argsort(sampson_errors[rejected_indices], kind="stable")
+                np.argsort(errors[rejected_indices], kind="stable")
             ]
             inliers[ranked_indices[:missing]] = True
-
-            print(f"!!!! Added {missing} fallback matches with smallest Sampson errors")
 
         return p1[inliers], p2[inliers]
 
 
+        
     
     def filtered_matching(self, img1, img2, max_matches, mask1=None, mask2=None, min_cossim=0.83, img1_kpts=None, img1_desc=None, img2_kpts=None, img2_desc=None, img1_dist=None, img2_dist=None, ransac_threshold = 2.0, ransac_confidence=0.999) :
         """
@@ -710,21 +712,24 @@ class IbvsTools :
         idxs0, idxs1 = self.xfeat.match(img2_desc, img1_desc, min_cossim=min_cossim)
         matches_img2 = img2_kpts[idxs0].detach().cpu().numpy()
         matches_img1 = img1_kpts[idxs1].detach().cpu().numpy()
-
+                
         safe_indices, dist1, dist2 = self.border_safe_indices(matches_img1, matches_img2, mask1, mask2, dist1=img1_dist, dist2=img2_dist)   
+
         matches_img2 = matches_img2[safe_indices]
         matches_img1 = matches_img1[safe_indices]
 
         matches_img2, matches_img1 = self.filter_matches_ransac(matches_img2, matches_img1, ransac_threshold=ransac_threshold, confidence=ransac_confidence)
         
         matches_img2, matches_img1 = IbvsTools.select_distributed_matches(matches_img2, matches_img1, self.CAM_W, self.CAM_H, top_x=max_matches)
-
+        
         matches_img2 = matches_img2.astype(np.int32)
         matches_img1 = matches_img1.astype(np.int32)
 
         return matches_img1, matches_img2, dist1, dist2
 
     
+
+
 
 
 

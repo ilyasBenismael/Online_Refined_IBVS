@@ -4,7 +4,6 @@ from plyfile import PlyData, PlyElement
 from gsplat import rasterization
 import numpy as np
 import open3d as o3d
-from moge.model.v2 import MoGeModel
 import utils3d 
 import cv2
 import subprocess
@@ -404,7 +403,6 @@ class GaussiansHandling :
 
 
 
-
     @staticmethod
     def get_moge_points(img, fov_x = None, reso_div = None, model_reso_lvl = 8, use_fp16_bool = True, depth_edge_threshold=0.005, moge_model = None):
         
@@ -416,10 +414,7 @@ class GaussiansHandling :
             img = cv2.resize(img, (new_w, new_h), cv2.INTER_AREA)
 
 
-
         # create nd put MoGe to eval
-        if moge_model is None :
-            moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to("cuda")
         moge_model.eval()
 
         # Making sure img is in 0-1
@@ -429,11 +424,12 @@ class GaussiansHandling :
         # turn img to torch and apply moge
         image = torch.from_numpy(img).float().to("cuda").permute(2, 0, 1)
         t0 = time.time()
-
+        
         if fov_x is None : 
             output = moge_model.infer(image, resolution_level=model_reso_lvl, use_fp16=use_fp16_bool)
         else : 
-            output = moge_model.infer(image, resolution_level=model_reso_lvl, use_fp16=use_fp16_bool, fov_x = fov_x)    
+            output = moge_model.infer(image, resolution_level=model_reso_lvl, use_fp16=use_fp16_bool, fov_x = fov_x)
+        
         print(f"[infer] Took {time.time() - t0:.3f} sec")
 
         points = output["points"].cpu().numpy()  # (H, W, 3)
@@ -494,11 +490,29 @@ class GaussiansHandling :
 
 
 
+    @staticmethod
+    def scale_gaussians(gaussians, scale_factor):
+        """Uniformly rescale Gaussian positions and sizes around the origin."""
+        means, quats, scales, opacities, sh = gaussians
+
+        return [
+            means * scale_factor,
+            quats,
+            scales * scale_factor,
+            opacities,
+            sh,
+        ]
 
 
 
 
 
+    @staticmethod
+    def scale_pose(pose, scale_factor):
+        """Rescale a 4x4 camera pose to match a scene scaled around the origin."""
+        scaled_pose = np.array(pose, dtype=np.float64, copy=True)
+        scaled_pose[:3, 3] *= scale_factor
+        return scaled_pose
 
 
     @staticmethod

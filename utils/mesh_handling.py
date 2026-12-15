@@ -976,12 +976,6 @@ class MeshHandling :
 
 
 
-
-
-
-
-
-
     @staticmethod
     def get_subsurface_centers_and_colors(points, colors, organized_subsurfaces):
         """
@@ -1010,19 +1004,6 @@ class MeshHandling :
 
         return np.asarray(centers_xyz), np.asarray(centers_rgb)
     
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -1092,11 +1073,6 @@ class MeshHandling :
         groups = np.split(idx, cuts)                # first group = 0, second = 1, third = 2 ...
 
         return groups, label_map
-
-
-
-
-
 
 
 

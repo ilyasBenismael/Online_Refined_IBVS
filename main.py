@@ -17,8 +17,7 @@ import numpy as np
 import open3d as o3d
 import queue  
 import pycolmap
-import torch
-from moge.model.v2 import MoGeModel
+import gc, torch
 from plyfile import PlyData
 from skimage.metrics import structural_similarity as ssim
 from wcwidth import wcswidth
@@ -33,6 +32,10 @@ from utils.mesh_handling import MeshHandling
 from utils.my_utils import MyUtils
 from utils.poses_handling import PosesHandling
 from utils.incremental_tsdf import IncrementalTSDFMesher
+from utils.track_des0_matches import track_des0_matches
+
+from moge.model.v2 import MoGeModel as MoGeModelV2
+from moge.model.v3 import MoGeModel as MoGeModelV3
 
 # Add accelerated_features to our Python paths , so that when featx script gets executed it xill know where to find the modules
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -45,19 +48,19 @@ from modules.xfeat import XFeat
 
 # Main params
 
-#"""
+"""
 scene_name = "playroom"
 case_nbr = 1
 CAM_W, CAM_H = 1264, 832
 init_img_gs1_name = init_img_name_sfm1 = "DSC05576.jpg"
-#"""
-
 """
+
+#"""
 scene_name = "livingroom"
 case_nbr = 1
 CAM_W, CAM_H = 1557, 1038
 init_img_gs1_name = init_img_name_sfm1 = "DSCF4956.JPG"
-"""
+#"""
 
 """
 scene_name = "thehouse"
@@ -73,7 +76,7 @@ diff_lvl = 1
 dt_ibvs = 0.03
 max_ibvs_nbr_itrs_init = 10000 # stagnation detection is on
 ibvs_pxl_error_conv = 0.02
-lambda_gain = 0.13 
+lambda_gain = 0.1 
 ibvs_nbr_features = 25
 cossim_thresh = 0.83
 
@@ -85,12 +88,12 @@ new_kf_motion_ratio = 0.005 # 0.5% of img_W
 
 
 # GS Vars
-gs_nbr_itrs = 200
+gs_nbr_itrs = 300
 gs_nbr_itrs2 = 100
-pose_refi_itrs = 30
+pose_refi_itrs = 50
 last_2_kfs_weight = 4
 des_refi_itrs = 250
-pxl_err_to_refi = 0.05 # ibvs err to apply des0 refinement
+pxl_err_to_refi = 0.1 # ibvs err to apply des0 refinement
 
 
 # Moge vars
@@ -546,7 +549,7 @@ def local_cloud_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event,
 
         # Load MoGe
         _t = time.time()
-        moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to("cuda")
+        moge_model3 = MoGeModelV3.from_pretrained("microsoft/moge-3-vitl").to("cuda")
         msg = f"🟢{i}-Just Loaded Moge model"; _t = log_stage(msg, _t)
 
         # Init img infos as last kf infos
@@ -612,7 +615,7 @@ def local_cloud_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event,
             if kf_valid:
                 # Get the corresp world pose & render and save
                 R_new = R.T; t_new = (-R.T @ np.asarray(t).reshape(3, 1)).ravel()
-                pose_refined = LinAlgeb.get_homog_frm_rt(R_new, t_new);
+                pose_refined = LinAlgeb.get_homog_frm_rt(R_new, t_new)
                 curr_kf_pose_gs2 = LinAlgeb.transform_pose(last_kf_pose, pose_refined)
 
                 # One single render of the accum cloud at this pose: we use the image for saving and the depth for the new pixels mask
@@ -624,7 +627,7 @@ def local_cloud_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event,
                 # Get keyframe's Cloud ________________________________
 
                 masked_moge_points_cam_kf, masked_moge_colors_kf, all_moge_points_cam_kf, all_moge_colors_kf, moge_mask_kf, _, _ = GaussiansHandling.get_moge_points(
-                    curr_keyframe,fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False)
+                    curr_keyframe,fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False)
                 masked_moge_points_kf_world = LinAlgeb.transform_points_to_world(masked_moge_points_cam_kf, curr_kf_pose_gs2)
                 all_moge_points_kf_world = LinAlgeb.transform_points_to_world(all_moge_points_cam_kf, curr_kf_pose_gs2)
                 masked_moge_points_kf_world_o3d = MeshHandling.turn_points_to_o3d(masked_moge_points_kf_world, masked_moge_colors_kf)
@@ -764,7 +767,7 @@ def local_mesh_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, 
 
         # loading moge model once in the beg
         _t = time.time()
-        moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to("cuda")
+        moge_model3 = MoGeModelV3.from_pretrained("microsoft/moge-3-vitl").to("cuda")
         msg = f"🟢{i}-Just Loaded Moge model"; _t = log_stage(msg, _t)
 
         # Initialize the TSD_mesher
@@ -842,7 +845,7 @@ def local_mesh_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, 
 
                 # Get the Kf's Pi and put it in frame
                 masked_points, masked_colors, all_moge_points_cam, all_moge_colors, moge_mask, _, normals = GaussiansHandling.get_moge_points(
-                    curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False
+                    curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False
                 )
                 all_moge_points = LinAlgeb.transform_points_to_world(all_moge_points_cam, curr_keyframe_pose_gs2)
                 msg = f"🟢{i}-Got kf {kf_vrsn} moge cloud"; _t = log_stage(msg, _t)
@@ -950,6 +953,9 @@ def local_mesh_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, 
 
 
 
+
+
+
 def local_gs_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, moge_points1_cmfrm, moge_colors1, moge_mask1, moge_normals1, moge_des_trans, moge_intrins, init_img, new_case_test_path):
     import queue
 
@@ -960,7 +966,7 @@ def local_gs_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, mo
         #gs_refi_path = f"{new_case_test_path}/results/gs_refi"
 
         # Init Vars
-        gs_nbr_itrs = 200
+        gs_nbr_itrs = 300
         gs_nbr_itrs2 = 100
         pose_refi_itrs = 50
         last_2_kfs_weight = 4
@@ -992,7 +998,7 @@ def local_gs_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, mo
 
         # Load the MoGe model once at the beginning.
         _t = time.time()
-        moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to("cuda")
+        moge_model3 = MoGeModelV3.from_pretrained("microsoft/moge-3-vitl").to("cuda")        
         msg = f"🟢{i}-Just Loaded Moge model"; dt = time.time() - _t; print(f"{msg} || {dt:.3f} s"); log_to_table(msg, "gs", dt)
 
         # Last-kf infos used for PnP pose estimation (init image is the first "last kf")
@@ -1061,7 +1067,7 @@ def local_gs_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, mo
             
             # get kf moge cloud
             _, _, all_moge_points_cam, all_moge_colors, moge_mask, _, normals = GaussiansHandling.get_moge_points(
-                curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False)
+                curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False)
             all_moge_points = LinAlgeb.transform_points_to_world(all_moge_points_cam, curr_keyframe_pose_gs2)
 
 
@@ -1190,7 +1196,9 @@ def local_gs_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, mo
 
 
 
-def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_ply_path, init_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_gs1, fy_gs1, new_case_test_path) :
+
+
+def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussians1, init_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_gs1, fy_gs1, new_case_test_path) :
 
     try:
 
@@ -1211,7 +1219,6 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_pl
         msg = f"🔵Ibvs_loop launched"; print(msg); log_to_table(msg, 'ibvs', 0); _t = time.time()
         
         # Loading gs1
-        gaussians1 = GaussiansHandling.load_gaussians_from_ply(gs1_ply_path)
         intrins_gs1 = PosesHandling.get_intrins_gs(gs1_sfm_path)
         last_kf_sent = False
         
@@ -1232,6 +1239,12 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_pl
         best_median_error = None
         last_progress_count = 0
         des_mask = MyUtils.load_frst_dict_np_elmnt(des_masks_path)
+
+        # loading moge infos
+        moge_model2 = MoGeModelV2.from_pretrained("microsoft/moge-2-vits-normal").to("cuda")
+        fov_x_rad = 2 * np.arctan(CAM_W / (2 * fx_gs1))
+        fov_x_deg = np.rad2deg(fov_x_rad)
+
    
         msg = f"🔵Loaded xfeat and gs1"; dt = time.time()-_t; _t = time.time()
         print(msg); log_to_table(msg, 'ibvs', dt)
@@ -1248,7 +1261,7 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_pl
                 msg = f"🔵🔵{i}-Got new des_img({des_vrsn})"; print(msg); log_to_table(msg, 'ibvs', 0)
 
             # Render new cur_gs_pic and get its depth_map
-            cur_gs1_img, cur_gs1_depth_map = GaussiansHandling.render_gs_pic(*gaussians1, T=cur_pose_gs1, K=intrins_gs1, W=CAM_W, H=CAM_H)
+            cur_gs1_img, _ = GaussiansHandling.render_gs_pic(*gaussians1, T=cur_pose_gs1, K=intrins_gs1, W=CAM_W, H=CAM_H)
 
             # 1 - Match current_gs1_frame with des_img
             cur_kpts, cur_desc = ibvs_tools.get_xfeat_kpts(cur_gs1_img)
@@ -1286,6 +1299,14 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_pl
             # 2 - Get ss and depth from the matches (to make intr matrix)
             Ss_star = ibvs_tools.get_Ss_from_uv(matches_des)
             Ss_cur = ibvs_tools.get_Ss_from_uv(matches_cur)
+
+            # Get ibvs depth map each 50 itrs 
+            if((i==1) or (i % 50 == 0)):
+                _t = time.time()
+                _, _, all_moge_points_cam, _, _, _, _ = GaussiansHandling.get_moge_points(
+                cur_gs1_img, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model2, use_fp16_bool=True)
+                cur_gs1_depth_map = all_moge_points_cam[:, :, 2].copy()
+                dt = time.time()-_t;  print(f"🔵{i}-ibvs depth in {dt:.3f} s")
             Ss_Z_cur = ibvs_tools.get_feats_depth(matches_cur, cur_gs1_depth_map)
 
             # 3 - Get the error vector
@@ -1310,14 +1331,12 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_pl
             ibvs_infos = [pxl_error, pose_error, cond_nbr, V, [matches_cur, matches_des], cur_pose_gs1, time.time()]
             MyUtils.accumulate_array(ibvs_infos_storage, i, ibvs_infos)
 
-
             msg = f"🔵{i}-IBVS: 2d_err:{pxl_error:.4f} | des_img({des_vrsn})"; dt = time.time()-_t   
             if (i % 50) == 0:  
                 log_to_table(msg, "ibvs", dt); print(msg)
                 cur_mtch_gs_img = ImageHandling.draw_matches(matches_cur, matches_des, cur_gs1_img, des_img)
                 ImageHandling.save_img(cur_mtch_gs_img, i, matches_frames_path)
                 MyUtils.cleanup()
-
 
             # Check convergance if 2 successive itrs are below trshhld
             if pxl_error < ibvs_pxl_error_conv:
@@ -1553,25 +1572,24 @@ def prepare_test_case(des_img_path, case_test_path):
 
     # Copy and rename files.
     shutil.copy2(
-        #des0_source,
-        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des0.png",
+        des0_source,
+        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des0.png",
         desired_imgs_path / "des0.png")
 
     shutil.copy2(
-        #mask_source,
-        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des_masks.npy",
+        mask_source,
+        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des_masks.npy",
         desired_imgs_path / "des_masks.npy")
 
     shutil.copy2(
-        #pose_source,
-        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/init_des_trans.npy",
+        pose_source,
+        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/init_des_trans.npy",
         new_case_path / "init_des_trans.npy")
 
     shutil.copy2(
-        #gt_des_source,
-        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/gt_des.png",
-        desired_imgs_path / "gt_des.png")
-    
+        gt_des_source,
+        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/gt_des.png",
+        desired_imgs_path / "gt_des.png")    
 
     print(
         f"Prepared level {diff_lvl}, test {tst_nbr}:\n"
@@ -1658,7 +1676,7 @@ def save_case_error(case_path, source, error_text):
 def testing_gs_pose_refinement() :
 
     # Configs
-    moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to("cuda") 
+    moge_model3 = MoGeModelV3.from_pretrained("microsoft/moge-3-vitl").to("cuda")
     scene_path = "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/new_tests/livingroom"
     test_path = f"{scene_path}/case_32"
     keyframe_names = ["keyframe2.png", "keyframe4.png", "keyframe6.png","keyframe8.png", "keyframe9.png", "keyframe10.png", 
@@ -1677,7 +1695,7 @@ def testing_gs_pose_refinement() :
 
     # Getting P0
     masked_moge_points_cam_init, masked_moge_colors_init, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_intrins, normals_init = GaussiansHandling.get_moge_points(
-            init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False) 
+            init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False) 
 
     # Getting Intrinsics
     fx_moge = moge_intrins[0, 0].item() * CAM_W
@@ -1725,7 +1743,7 @@ def testing_gs_pose_refinement() :
 
         # Get MoGe Points of keyframe
         _, _, all_moge_points_cam, all_moge_colors, moge_mask, _, _ = GaussiansHandling.get_moge_points(
-            keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False)
+            keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False)
         all_moge_points = LinAlgeb.transform_points_to_world(all_moge_points_cam, refined_kf_pose)
 
         # Align its cloud with init moge
@@ -1815,10 +1833,6 @@ def testing_des_dense_matching(test_path, ibvs_tools : IbvsTools, moge_model, ma
 
 
 
-
-
-
-
 def testing_des_dense_matching_seq(
     test_path,
     ibvs_tools: IbvsTools,
@@ -1888,8 +1902,8 @@ def draw_I0_des0_reprojections(
     des_img,
     moge_mask_init,
     reprojections,
-    max_matches=40,
-):
+    max_matches=40):
+
     mask = np.asarray(moge_mask_init, dtype=bool)
 
     if mask.shape != init_img.shape[:2]:
@@ -1911,8 +1925,7 @@ def draw_I0_des0_reprojections(
     if len(valid_indices) > max_matches:
         rng = np.random.default_rng(0)
         valid_indices = rng.choice(
-            valid_indices, size=max_matches, replace=False
-        )
+            valid_indices, size=max_matches, replace=False)
 
     matches_init = pixels_init[valid_indices]
     matches_des = np.asarray(
@@ -1922,22 +1935,69 @@ def draw_I0_des0_reprojections(
 
     print(f"Drawing {len(matches_init)} reprojection matches")
 
+
     return ImageHandling.draw_matches(
         matches_init,
         matches_des,
         init_img,
-        des_img,
-    )
+        des_img)
 
 
 
 
-def matching_I0_to_des0(points_init, Td, depth_map, fx, fy, cx, cy, point_size=5, depth_tolerance_abs=0.005, depth_tolerance_rel=0.002):
-    
+
+
+def matching_I0_to_des0(
+    points_init,
+    Td,
+    depth_map,
+    fx,
+    fy,
+    cx,
+    cy,
+    moge_mask_init,
+    point_size=5,
+    depth_tolerance_abs=0.005,
+    depth_tolerance_rel=0.002,
+):
+    """
+    Project initial-image 3D points into the desired image.
+
+    points_init must follow the ordering:
+        points_init_full.reshape(-1, 3)[moge_mask_init.reshape(-1)]
+
+    Returns
+    -------
+    pixels : list
+        One desired-image coordinate (u, v), or None, per input point.
+
+    point_id_map : ndarray, shape (H_des, W_des)
+        Nearest input point index at each footprint pixel; -1 if uncovered.
+
+    matches_init : ndarray, shape (N, 2)
+        Initial-image coordinates (u, v) of all accepted correspondences.
+
+    matches_des : ndarray, shape (N, 2)
+        Corresponding desired-image coordinates (u, v).
+    """
     points = np.asarray(points_init, dtype=np.float64).reshape(-1, 3)
     Td = np.asarray(Td, dtype=np.float64)
     depth = np.asarray(depth_map)
     height, width = depth.shape
+
+    mask = np.asarray(moge_mask_init, dtype=bool)
+    if mask.ndim != 2:
+        raise ValueError("moge_mask_init must be a 2D mask.")
+
+    # Recover initial-image pixels in the same order as the input points.
+    v_init, u_init = np.nonzero(mask)
+    pixels_init = np.column_stack((u_init, v_init))
+
+    if len(pixels_init) != len(points):
+        raise ValueError(
+            "The number of valid mask pixels must match the input point count."
+        )
+
     pixels = [None] * len(points)
 
     # Td is camera-to-world: transform cloud points into the desired camera.
@@ -1955,10 +2015,14 @@ def matching_I0_to_des0(points_init, Td, depth_map, fx, fy, cx, cy, point_size=5
 
     # Include points just outside the image if their footprints reach inside.
     possible = (
-        np.isfinite(u) & np.isfinite(v)
-        & (u >= -radius - 1) & (u < width + radius + 1)
-        & (v >= -radius - 1) & (v < height + radius + 1)
+        np.isfinite(u)
+        & np.isfinite(v)
+        & (u >= -radius - 1)
+        & (u < width + radius + 1)
+        & (v >= -radius - 1)
+        & (v < height + radius + 1)
     )
+
     indices = indices[possible]
     u = np.rint(u[possible]).astype(np.int64)
     v = np.rint(v[possible]).astype(np.int64)
@@ -1978,6 +2042,7 @@ def matching_I0_to_des0(points_init, Td, depth_map, fx, fy, cx, cy, point_size=5
         px, py = u + dx, v + dy
         inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
         ids = py[inside] * width + px[inside]
+
         np.minimum.at(depth_buffer, ids, z[inside])
 
     # Record the winning point index; equal-depth ties use the smaller index.
@@ -1985,6 +2050,7 @@ def matching_I0_to_des0(points_init, Td, depth_map, fx, fy, cx, cy, point_size=5
         px, py = u + dx, v + dy
         inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
         ids = py[inside] * width + px[inside]
+
         nearest = z[inside] == depth_buffer[ids]
         np.minimum.at(owner, ids[nearest], indices[inside][nearest])
 
@@ -1995,17 +2061,30 @@ def matching_I0_to_des0(points_init, Td, depth_map, fx, fy, cx, cy, point_size=5
 
     center_depth = points_des[center_indices, 2]
     nearest_depth = depth_buffer[center_v * width + center_u]
-    tolerance = (depth_tolerance_abs + depth_tolerance_rel * nearest_depth)
+
+    tolerance = depth_tolerance_abs + depth_tolerance_rel * nearest_depth
     visible = (center_depth - nearest_depth) <= tolerance
 
+    # Build all accepted initial/desired pixel pairs in matching order.
+    visible_indices = center_indices[visible]
 
-    for index, px, py in zip(center_indices[visible], center_u[visible], center_v[visible]):
+    matches_init = pixels_init[visible_indices].astype(np.int64, copy=False)
+    matches_des = np.column_stack(
+        (center_u[visible], center_v[visible])
+    ).astype(np.int64, copy=False)
+
+    for index, (px, py) in zip(visible_indices, matches_des):
         pixels[int(index)] = (int(px), int(py))
 
     owner[owner == len(points)] = -1
     point_id_map = owner.reshape(height, width)
 
-    return pixels, point_id_map
+    return pixels, point_id_map, matches_init, matches_des
+
+
+
+
+
 
 
 
@@ -2030,62 +2109,75 @@ def render_des0_from_pixels(point_id_map, colors, height, width):
 
 
 def main() :
-
-
+    
     # Load Main compos and elements _______________________________________________________________________________________  
 
     # Loading moge, gs1, gs1_intrins, making the mesh_handling, 
-    moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to("cuda") 
+    moge_model3 = MoGeModelV3.from_pretrained("microsoft/moge-3-vitl").to("cuda").eval()
     gaussians1 = GaussiansHandling.load_gaussians_from_ply(gs1_ply_path)
     gs1_recon = PosesHandling.get_recons(gs1_sfm_path)
+
+    """
     K_gs1 = PosesHandling.get_cam_matrix(gs1_recon)
-    intrins_gs1 = GaussiansHandling.turn_cam_matrix_to_gsplat_format(K_gs1)
+    intrins_gs1 = GaussiansHandling.turn_cam_matrix_to_gsplat_format(K_gs1)   
+
+    fx_moge = K_gs1[0, 0]
+    fy_moge = K_gs1[1, 1]
+    cx_moge = K_gs1[0, 2]
+    cy_moge = K_gs1[1, 2]   
+    #"""
+
+    #"""livingroom
+    fx_moge = 1586.4139278970772
+    fy_moge = 1588.1052572089864
+    cx_moge = 778.5
+    cy_moge = 519.0
+    gs_scaling_factor = 1.0 / 2.12
+    #"""
+
+    """thehouse
+    fx_moge = 913.4813339710236
+    fy_moge = 913.4813733100891
+    cx_moge = 666.0
+    cy_moge = 438.0
+    gs_scaling_factor = 1.0 / 1.0
+    """
     
-
-    """
-    fx_gs1 = fx_moge = K_gs1[0, 0]
-    fy_gs1 = fy_moge = K_gs1[1, 1]
-    cx_gs1 = cx_moge = K_gs1[0, 2]
-    cy_gs1 = cy_moge = K_gs1[1, 2]   
-    #"""
-
-    """livingroom
-    fx_gs1 = fx_moge = 1586.4139278970772
-    fy_gs1 = fy_moge = 1588.1052572089864
-    cx_gs1 = cx_moge = 778.5
-    cy_gs1 = cy_moge = 519.0
-    """
-
-    """ thehouse
-    fx_gs1 = fx_moge = 913.4813339710236
-    fy_gs1 = fy_moge = 913.4813733100891
-    cx_gs1 = cx_moge = 666.0
-    cy_gs1 = cy_moge = 438.0
+    """ __gs1 ones
+    fx_moge = 1035.44232036451
+    fy_moge = 1035.4423742294312
+    cx_moge = 666.0
+    cy_moge = 438.0
+    gs_scaling_factor = 1.0 / 1.0
     """
 
 
-    #""" playroom
-    fx_gs1 = fx_moge = 727.6869659423828
-    fy_gs1 = fy_moge = 727.6869812011719
-    cx_gs1 = cx_moge = 632.0 
-    cy_gs1 = cy_moge = 416.0
-    #"""
-
-    fx_gs1 = fx_moge = 1040.0290120583456
-    fy_gs1 = fy_moge = 1040.2378644416935
-    cx_gs1 = cx_moge = 632.0 
-    cy_gs1 = cy_moge = 416.0
+    """ playroom
+    fx_moge = 727.6869659423828
+    fy_moge = 727.6869812011719
+    cx_moge = 632.0 
+    cy_moge = 416.0
+    gs_scaling_factor = 1.0 / 2.65
+    """
+    
+    """
+    fx_moge = 1040.0290120583456
+    fy_moge = 1040.2378644416935
+    cx_moge = 632.0 
+    cy_moge = 416.0
+    gs_scaling_factor = 1.0 / 2.65
+    """
 
     """
     moge_intrins  = np.array([
-    [fx_gs1, 0.0, cx_gs1],
-    [0.0, fy_gs1, cy_gs1],
+    [fx_moge, 0.0, cx_moge],
+    [0.0, fy_moge, cy_moge],
     [0.0, 0.0, 1.0]], dtype=np.float64)
     """
     
     # Get fovx
     #"""
-    fov_x_rad = 2 * np.arctan(CAM_W / (2 * fx_gs1))
+    fov_x_rad = 2 * np.arctan(CAM_W / (2 * fx_moge))
     fov_x_deg = np.rad2deg(fov_x_rad)
     #"""
     
@@ -2095,26 +2187,39 @@ def main() :
     init_img_pose_gs1 = PosesHandling.get_img_sfm_pose(gs1_recon, init_img_gs1_name)
     #"""
 
+    # scaling the global 3dgs and init pose _____________________
+    #"""
+    gaussians1 = GaussiansHandling.scale_gaussians(gaussians1, gs_scaling_factor)
+    init_img_pose_gs1 = GaussiansHandling.scale_pose(init_img_pose_gs1, gs_scaling_factor)
+    #"""
+    
+    #GaussiansHandling.turn_gaussians_to_ply(gaussians1,"/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/gs_scaled.ply")
+    #return
+
     # Getting P0
     #"""
     masked_moge_points_cam_init, masked_moge_colors_init, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, _ , normals_init = GaussiansHandling.get_moge_points(
-        init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False, fov_x=fov_x_deg) 
-    init_moge_points_o3d =  MeshHandling.turn_points_to_o3d(masked_moge_points_cam_init, masked_moge_colors_init)
+        init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False, fov_x=fov_x_deg) 
+    #init_moge_points_o3d =  MeshHandling.turn_points_to_o3d(masked_moge_points_cam_init, masked_moge_colors_init)
+
+    del moge_model3
+    gc.collect()
+    torch.cuda.empty_cache()
     #"""
 
     """
     masked_moge_points_cam_init, masked_moge_colors_init, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_intrins, normals_init = GaussiansHandling.get_moge_points(
-            init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model, use_fp16_bool=False) 
+            init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False) 
     init_moge_points_o3d =  MeshHandling.turn_points_to_o3d(masked_moge_points_cam_init, masked_moge_colors_init)        
     """
     
     
     # Get the intrins of moge
     """
-    fx_gs1 = fx_moge = moge_intrins[0, 0].item() * CAM_W
-    fy_gs1 = fy_moge = moge_intrins[1, 1].item() * CAM_H
-    cx_gs1 = cx_moge = moge_intrins[0, 2].item() * CAM_W
-    cy_gs1 = cy_moge = moge_intrins[1, 2].item() * CAM_H
+    fx_moge = moge_intrins[0, 0].item() * CAM_W
+    fy_moge = moge_intrins[1, 1].item() * CAM_H
+    cx_moge = moge_intrins[0, 2].item() * CAM_W
+    cy_moge = moge_intrins[1, 2].item() * CAM_H
     """
     
     #"""
@@ -2122,30 +2227,11 @@ def main() :
     [fx_moge, 0.0, cx_moge],
     [0.0, fy_moge, cy_moge],
     [0.0, 0.0, 1.0]], dtype=np.float64)
+    intrins_gs = GaussiansHandling.turn_cam_matrix_to_gsplat_format(moge_intrins)   
     #"""
     
-    """
-    mesh_handling = MeshHandling(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge) 
-    ibvs_tools = IbvsTools(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge)
-    """
-
-
-    # des0 desne matching test ____________________
-    """
-    test_path= "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test/playroom/playroom_case1/level_4/case_25_gs"
-    init_des_pose = MyUtils.load_frst_dict_np_elmnt(f"{test_path}/init_des_trans.npy")
-    des_render, des_depth = mesh_handling.render_mesh_pic([init_moge_points_o3d], init_des_pose)
-    P0_reprojections, point_id_map = matching_I0_to_des0(masked_moge_points_cam_init, init_des_pose, des_depth, fx_moge, fy_moge, cx_moge, cy_moge, point_size=3)
-    
-    des_own_render = render_des0_from_pixels(point_id_map, masked_moge_colors_init, CAM_H, CAM_W)
-    ImageHandling.plot_2_imgs(des_render, des_own_render)
-    
-    matches_img = draw_I0_des0_reprojections(init_img, des_own_render, moge_mask_init, P0_reprojections, max_matches=100)
-    ImageHandling.plot_img(matches_img)
-
-    return
-    """
-
+    mesh_handling = MeshHandling(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge,)
+    ibvs_tools = IbvsTools(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge,)
 
 
     # Saving init infos_______________________
@@ -2296,13 +2382,11 @@ def main() :
     return
     """
 
-
  
     # Prepare the case test folders for the clean desired imgs _________________________________________________________________________________
     
-    des_imgs_paths = get_lvl_des_paths(case_test_path, levels=[1], tst_nbrs=[1])
+    des_imgs_paths = get_lvl_des_paths(case_test_path, levels=[4], tst_nbrs=[6, 18, 21, 32, 38])
     
-     
     for des_img_path in des_imgs_paths : 
 
         try :
@@ -2323,7 +2407,7 @@ def main() :
             
             # Adding intrs to text    
             #"""
-            intrins_line = f"fx_gs1 {fx_gs1} , fy_gs1 {fy_gs1}, cx_gs1 {cx_gs1}, cy_gs1 {cy_gs1} \nfx_moge {fx_moge} , fy_moge {fy_moge}, cx_moge {cx_moge}, cy_moge {cy_moge}"
+            intrins_line = f"fx_moge {fx_moge} , fy_moge {fy_moge}, cx_moge {cx_moge}, cy_moge {cy_moge}"
             MyUtils.add_line_to_text(configs_path, "Intrinsics______")
             MyUtils.add_line_to_text(configs_path, intrins_line)
             #"""
@@ -2337,7 +2421,7 @@ def main() :
 
             # Get I*0 to start ibvs, init_frame for ibvs next frame selection
             des_img = ImageHandling.load_np_img(f"{des_imgs_path}/des0.png")
-            #des_img_mask = MyUtils.load_frst_dict_np_elmnt(f"{des_imgs_path}/des_masks.npy")
+            des_img_mask = MyUtils.load_frst_dict_np_elmnt(f"{des_imgs_path}/des_masks.npy")
 
             # Get init pose in gs1 for ibvs start, and des poses in gs1 for GT
             gs1_recon_align = PosesHandling.get_recons(gs1_sfm_aligned_path)
@@ -2351,7 +2435,7 @@ def main() :
             moge_mask1 = MyUtils.load_frst_dict_np_elmnt(f"{parent_case_test_path}/moge_mask1.npy")
             """
             
-            #dyna_ibvs(gaussians1, intrins_gs1, init_img_pose_gs1, des_img, des_img_mask, gt_des_pose_gs1, new_case_test_path)
+            #dyna_ibvs(gaussians1, intrins_gs, init_img_pose_gs1, des_img, des_img_mask, gt_des_pose_gs1, new_case_test_path)
             #continue
 
             # Start multi-process elements // We can use fork or spawn (fork is faster and works on ubuntu)
@@ -2367,9 +2451,9 @@ def main() :
 
 
             # Starting the ibvs and gs loops after getting all the infos we need
-            p1 = ctx.Process(target=dyna_ibvs_loop, args=(shared, stop_event, kf_queue, des_img_queue, kf_event, gs1_ply_path, init_img_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_moge, fy_moge, new_case_test_path))
-            p2 = ctx.Process(target=local_cloud_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, masked_moge_points_cam_init, all_moge_colors_init, masked_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
-            #p2 = ctx.Process(target=local_mesh_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
+            p1 = ctx.Process(target=dyna_ibvs_loop, args=(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussians1, init_img_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_moge, fy_moge, new_case_test_path))
+            #p2 = ctx.Process(target=local_cloud_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, masked_moge_points_cam_init, all_moge_colors_init, masked_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
+            p2 = ctx.Process(target=local_mesh_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
             #p2 = ctx.Process(target=local_gs_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, normals_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
 
             p1.start()
@@ -2427,18 +2511,6 @@ def main() :
 
 
     
-
-
-
-
-
-
-
-
-
-
-
-    
 if __name__ == "__main__":
     main()
 
@@ -2482,8 +2554,157 @@ if __name__ == "__main__":
 
 
 
+    # ________________ matching des0 with all kfs ______________________________
+
+    """
 
 
+    # des0 dense matching test ____________________
+    test_path = (
+        "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/"
+        "online_ibvs_test/playroom/playroom_case1/level_4/"
+        "case_25_gs/test_matches")
+    
+    output_dir = os.path.join(test_path, "tracked_matches")
+    os.makedirs(output_dir, exist_ok=True)
+
+    des_0 = ImageHandling.load_np_img(f"{test_path}/des0.png")
+    init_img = ImageHandling.load_np_img(f"{test_path}/init_img.png")
+
+    kf_names = [
+        "keyframe2.png",
+        "keyframe5.png",
+        "keyframe8.png",
+        "keyframe15.png"]
+
+
+    # Get the dense I0-des0 correspondences BEFORE tracking.
+    init_des_pose = MyUtils.load_frst_dict_np_elmnt(
+        f"{test_path}/init_des_trans.npy")
+    
+    des_render, des_depth = mesh_handling.render_mesh_pic([init_moge_points_o3d], init_des_pose)
+
+    if des_0.shape[:2] != des_depth.shape:
+        raise ValueError("des0.png and the rendered desired depth have different sizes.")
+
+    if np.asarray(moge_mask_init).shape != init_img.shape[:2]:
+        raise ValueError("moge_mask_init must match init_img.png's dimensions.")
+
+    P0_reprojections, point_id_map, matches_init_dense, matches_des_dense = (
+        matching_I0_to_des0(
+            masked_moge_points_cam_init,
+            init_des_pose,
+            des_depth,
+            fx_moge,
+            fy_moge,
+            cx_moge,
+            cy_moge,
+            moge_mask_init=moge_mask_init,
+            point_size=3))
+
+    np.savez_compressed(
+        os.path.join(output_dir, "dense_des0_to_I0.npz"),
+        matches_des=matches_des_dense,
+        matches_init=matches_init_dense)
+
+    print(f"Dense des0-I0 correspondences: {len(matches_des_dense)}")
+
+
+    # Compute pairwise matches and complete tracks through intermediate images.
+    max_draw_matches = 100
+
+    tracking_result = track_des0_matches(
+        test_path=test_path,
+        matches_des_init=matches_des_dense,
+        matches_init_des=matches_init_dense,
+        ibvs_tools=ibvs_tools,
+        ImageHandling=ImageHandling,
+        kf_names=kf_names,
+
+        patch_size=10,
+        max_matches=9999,
+        beam_width=16,
+
+        keep_one_per_patch=True,
+        require_all_kfs=False,
+        min_kfs=1,
+
+        max_draw_matches=max_draw_matches,
+        show=False,  # Save arrays before opening interactive plots.
+        save_pairwise=True,
+        print_coordinates=False,
+        output_dir=output_dir)
+
+
+    # Save ALL final des0-KF matches.
+    des0_kfs_matches = tracking_result["matches"]
+
+    for kf_name in kf_names:
+        kf_stem = os.path.splitext(kf_name)[0]
+        kf_matches = des0_kfs_matches[kf_name]
+
+        matches_path = os.path.join(
+            output_dir,
+            f"des0_to_{kf_stem}.npz",
+        )
+
+        np.savez_compressed(
+            matches_path,
+            matches_des=kf_matches["matches_des"],
+            matches_kf=kf_matches["matches_kf"],
+            track_ids=kf_matches["track_ids"],
+            seed_indices=kf_matches["seed_indices"],
+            paths=np.asarray(
+                [" -> ".join(path) for path in kf_matches["paths"]],
+                dtype=np.str_,
+            ),
+        )
+
+        print(
+            f"Saved {len(kf_matches['matches_des'])} matches: "
+            f"{matches_path}"
+        )
+
+
+    # Display the final matches. Sampling affects only visualization.
+    for kf_name in kf_names:
+        kf_matches = des0_kfs_matches[kf_name]
+        matches_des = kf_matches["matches_des"]
+        matches_kf = kf_matches["matches_kf"]
+
+        if len(matches_des) == 0:
+            print(f"No final matches to display for {kf_name}")
+            continue
+
+        draw_indices = np.arange(len(matches_des))
+
+        if len(draw_indices) > max_draw_matches:
+            draw_indices = np.sort(
+                np.random.default_rng(0).choice(
+                    draw_indices,
+                    size=max_draw_matches,
+                    replace=False,
+                )
+            )
+
+        kf_img = ImageHandling.load_np_img(
+            f"{test_path}/{kf_name}"
+        )
+
+        matches_img = ImageHandling.draw_matches(
+            matches_des[draw_indices],
+            matches_kf[draw_indices],
+            des_0,
+            kf_img,
+        )
+
+        print(
+            f"Displaying des0 -> {kf_name}: "
+            f"{len(draw_indices)}/{len(matches_des)} matches")
+        ImageHandling.plot_img(matches_img)
+
+    return
+    """
 
 
 
@@ -2516,7 +2737,7 @@ if __name__ == "__main__":
 
     # getting kf's moge points nd align it with gs2
     masked_moge_points_cam_kf, masked_moge_colors_kf, all_moge_points_cam_kf, all_moge_colors_kf, moge_mask_kf, moge_intrins, normals_kf = GaussiansHandling.get_moge_points(
-        curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold,moge_model=moge_model) 
+        curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold,moge_model=moge_model3) 
     all_moge_points_kf = LinAlgeb.transform_points_to_world(all_moge_points_cam_kf, kf_pose_gs2)
 
     # load current gaussian and render kf and get the alpha mask
@@ -2678,3 +2899,261 @@ if __name__ == "__main__":
 
     return
     """
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+"""
+def local_gs_loop(shared, stop_event, kf_queue, des_img_queue, des_img_event, moge_points1_cmfrm, moge_colors1, moge_mask1, moge_normals1, moge_des_trans, moge_intrins, init_img, new_case_test_path):
+    import queue
+
+    try:
+        # Update the paths inside this process (a parallel process does not inherit later changes to the globals)
+        update_case_paths(new_case_test_path)
+        gs_results_path = f"{new_case_test_path}/results/"
+        #gs_refi_path = f"{new_case_test_path}/results/gs_refi"
+
+        # Init Vars
+        gs_nbr_itrs = 200
+        gs_nbr_itrs2 = 100
+        pose_refi_itrs = 50
+        last_2_kfs_weight = 4
+        des_refi_itrs = 250
+
+        i = kf_vrsn  = 0
+        init = True
+        is_last_kf = False
+        poses_dict = {}; kf_names = []
+        init_img_name = "init_img.png"
+        des0_img = ImageHandling.load_np_img(f"{des_imgs_path}/des0.png")
+        des0_mask = MyUtils.load_frst_dict_np_elmnt(des_masks_path)
+                
+        # cam_init is the origin, so the init pose is identity and the MoGe cam frame IS the world (gs2) frame.
+        init_pose_gs2 = LinAlgeb.get_eye_matrix(4)
+        des_pose_gs2 = moge_des_trans
+        moge_points1 = moge_points1_cmfrm
+        poses_dict[init_img_name] = init_pose_gs2
+        ImageHandling.save_img(init_img, f"init_img", keyframes_path)
+        #moge_points1_o3d = MeshHandling.turn_points_to_o3d(moge_points1, moge_colors1)
+
+        # Intrinsics and helper objects
+        fx_moge = moge_intrins[0, 0]; fy_moge = moge_intrins[1, 1]; cx_moge = moge_intrins[0, 2]; cy_moge = moge_intrins[1, 2]
+        intrins_gs2 = GaussiansHandling.turn_cam_matrix_to_gsplat_format(moge_intrins)
+        mesh_handling = MeshHandling(CAM_W, CAM_H, fx_moge, fy_moge, cx_moge, cy_moge)
+        ibvs_tools = IbvsTools(CAM_W, CAM_H, fx_moge, fy_moge, cx_moge, cy_moge)
+        fov_x_rad = 2 * np.arctan(CAM_W / (2 * fx_moge))
+        fov_x_deg = np.rad2deg(fov_x_rad)
+
+        # Load the MoGe model once at the beginning.
+        _t = time.time()
+        moge_model3 = MoGeModelV3.from_pretrained("microsoft/moge-3-vitl").to("cuda")
+        msg = f"🟢{i}-Just Loaded Moge model"; dt = time.time() - _t; print(f"{msg} || {dt:.3f} s"); log_to_table(msg, "gs", dt)
+
+        # Last-kf infos used for PnP pose estimation (init image is the first "last kf")
+        last_kf_pose = init_pose_gs2
+        last_kf_cloud_cam = moge_points1_cmfrm
+        last_keyframe = init_img
+        last_kf_moge_mask = moge_mask1
+
+        while not shared["stop"] and not stop_event.is_set():
+            curr_keyframe = None
+
+            # Get the latest keyframe (drain the queue, keep the newest)
+            while True:
+                try:
+                    curr_keyframe_list = kf_queue.get(timeout=0.2)
+                except queue.Empty:
+                    break
+                curr_keyframe = curr_keyframe_list[0]
+                is_last_kf = is_last_kf or curr_keyframe_list[2]
+                kf_vrsn += 1
+                i += 1
+                msg = f"🟢🟢{i}-Received KF{kf_vrsn}"; print(msg); log_to_table(msg, "gs"); _t = time.time()
+
+            if curr_keyframe is None:
+                continue
+
+
+            # We init GS using P0 for the init keyframe____________________
+
+            if init:
+                # Turn img to gaussians based on txtr (normals -> planar surfaces -> sub-surfaces -> gaussians)
+                _, txtr_mask = ImageHandling.compute_texturemap_and_mask(init_img, threshold=0.08)
+                normal_groups, normal_label_map = MeshHandling.group_points_by_normals(points=moge_points1, normals=moge_normals1, valid_mask=moge_mask1)
+                organized_sub_surfaces = MeshHandling.organize_planar_subsurfaces(points=moge_points1, label_map=normal_label_map)
+                local_gaussians = GaussiansHandling.turn_surfaces_to_gaussians(points=moge_points1, colors=moge_colors1, organized_subsurfaces=organized_sub_surfaces,
+                                                                               texture_mask=txtr_mask, scale_multiplier=1.5)
+                msg = f"🟢{i}-Init gaussians from P0"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt)   
+
+            
+            # Keyframe pose estimation with PnP ____________________________________
+
+            # Init kf pose with Pnp (current keyframe X last keyframe's cloud)
+            matched_2ds_last_kf, matched_2ds_curr_kf, _, _ = ibvs_tools.filtered_matching(last_keyframe, curr_keyframe, max_matches=80, mask1=last_kf_moge_mask) # 2D matches
+            matched_3dpoints_lastkf_cam = MeshHandling.get_corresp_3d_points(matched_2ds_last_kf, last_kf_moge_mask, last_kf_cloud_cam) # corresp 3d points of last kf cloud
+            R, t, _ = PosesHandling.estimate_pose_pnp_ransac(matched_3dpoints_lastkf_cam, matched_2ds_curr_kf, moge_intrins) # PnP R,t using the pairs
+           
+            # Get the kf pose in gs2 frame based on the R,t we got
+            R_relative = R.T; t_relative = (-R.T @ np.asarray(t).reshape(3, 1)).ravel()
+            pnp_pose_relative = LinAlgeb.get_homog_frm_rt(R_relative, t_relative)
+            refined_pose_world = np.asarray(last_kf_pose, dtype=np.float64) @ pnp_pose_relative
+            msg = f"🟢{i}-init pose of Kf_{kf_vrsn} via pnp"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt); _t = time.time()
+
+            kf_render_pnp , _ = GaussiansHandling.render_gs_pic(*local_gaussians, refined_pose_world, intrins_gs2, CAM_W, CAM_H) # °°°°°°°
+            
+
+            # Keyframe pose refinement with diff_rendering ____________________________________
+            if not init :
+                refined_pose_world, _ = PosesHandling.optimize_keyframe_pose(
+                initial_pose_np=refined_pose_world, frame=curr_keyframe, gaussians=local_gaussians, K=intrins_gs2, W=CAM_W, H=CAM_H, iterations=pose_refi_itrs)
+                msg = f"🟢{i}-Refined pose of Kf_{kf_vrsn} via diff_rend"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt); _t = time.time()
+                
+            curr_keyframe_pose_gs2 = np.asarray(refined_pose_world, dtype=np.float64).reshape(4, 4)
+            kf_name = f"keyframe{kf_vrsn}"; poses_dict[kf_name] = curr_keyframe_pose_gs2; kf_names.append(kf_name)
+            kf_render_diffrntl , _ = GaussiansHandling.render_gs_pic(*local_gaussians, curr_keyframe_pose_gs2, intrins_gs2, CAM_W, CAM_H) # °°°°°°°
+            ImageHandling.save_img(curr_keyframe, f"keyframe{kf_vrsn}", keyframes_path)
+             
+
+            # Get kf cloud and align it with z correction against init cloud _____________________________________
+            
+            # get kf moge cloud
+            _, _, all_moge_points_cam, all_moge_colors, moge_mask, _, normals = GaussiansHandling.get_moge_points(
+                curr_keyframe, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False)
+            all_moge_points = LinAlgeb.transform_points_to_world(all_moge_points_cam, curr_keyframe_pose_gs2)
+
+
+            # 2d matches between the initial image and the current keyframe, and their 3D correspondences
+            matches_img1, matches_kf, _, _ = ibvs_tools.filtered_matching(init_img, curr_keyframe, max_matches=80, mask1=moge_mask1)
+            matched_3d_points_img1, matched_3d_points_kf = MeshHandling.get_corresp_3d_point_matches(
+                matches_img1, matches_kf, moge_mask1, moge_mask, moge_points1, all_moge_points)
+
+            all_moge_points_o3d = MeshHandling.turn_points_to_o3d(all_moge_points, all_moge_colors)
+            matches_cloud_img = ImageHandling.draw_matches(matches_img1, matches_kf, init_img, curr_keyframe) # °°°°°°°
+            clouds_img_init, _ = mesh_handling.render_mesh_pic([all_moge_points_o3d], curr_keyframe_pose_gs2) # °°°°°°°°°
+            
+            # Estimate the Z offset and correct the full current cloud
+            all_moge_points, _ = MeshHandling.estimate_and_apply_z_offset(
+                cloud1=matched_3d_points_img1, cloud2=matched_3d_points_kf, cloud2_full=all_moge_points, pose2_ofthecamcloud=curr_keyframe_pose_gs2)
+            msg = f"🟢{i}-Got kf {kf_vrsn} cloud and align it"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt); _t = time.time()
+
+            all_moge_points_o3d = MeshHandling.turn_points_to_o3d(all_moge_points, all_moge_colors)
+            clouds_img_after, _ = mesh_handling.render_mesh_pic([all_moge_points_o3d], curr_keyframe_pose_gs2) # °°°°°°°°°
+
+
+            # Get txtr mask + new pixel mask (opacity) ___________________________
+
+            # Get opacity mask 
+            _, _, alpha_map = GaussiansHandling.render_gs_pic(*local_gaussians, curr_keyframe_pose_gs2, intrins_gs2, CAM_W, CAM_H, rndr_alpha=True)
+            low_alpha_mask = GaussiansHandling.get_low_alpha_mask(alpha_map, alpha_threshold=0.5)
+
+            # Get texture mask
+            _, txtr_mask = ImageHandling.compute_texturemap_and_mask(curr_keyframe, threshold=0.08)
+            final_mask = low_alpha_mask & moge_mask # °°°°°°°°°°°°°
+
+            # Turning the new points to gaussians and merge (normals -> planar surfaces -> sub-surfaces -> gaussians)
+            # the grouping only compares normals between them, so the cam-frame normals are fine here
+            normal_groups, normal_label_map = MeshHandling.group_points_by_normals(points=all_moge_points, normals=normals, valid_mask=final_mask)
+            organized_sub_surfaces = MeshHandling.organize_planar_subsurfaces(points=all_moge_points, label_map=normal_label_map)
+            try:
+                new_gaussians = GaussiansHandling.turn_surfaces_to_gaussians(points=all_moge_points, colors=all_moge_colors, organized_subsurfaces=organized_sub_surfaces,
+                                                                             texture_mask=txtr_mask)
+                local_gaussians = GaussiansHandling.merge_2_gaussians(local_gaussians, new_gaussians)
+            except ValueError:
+                print(f"🟡{i}-No new gaussians for KF{kf_vrsn} (nothing new to add), skipping merge")
+            msg = f"🟢{i}-Turn new pointsclouds to gaussians nd merge"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt); _t = time.time()
+
+            kf_render_merge, _ = GaussiansHandling.render_gs_pic(*local_gaussians, curr_keyframe_pose_gs2, intrins_gs2, CAM_W, CAM_H) # °°°°°°°
+            des_render_merge, _ = GaussiansHandling.render_gs_pic(*local_gaussians, des_pose_gs2, intrins_gs2, CAM_W, CAM_H) # °°°°°°°°°°°°
+
+
+            # Train gaussians with poses ______________________________
+
+            poses_dict, local_gaussians, _ = GaussiansHandling.optimize_poses_gaussians(
+            kf_names[-2:], poses_dict, keyframes_path, intrins_gs2, local_gaussians, number_iters=gs_nbr_itrs, last_2_kfs_weight=last_2_kfs_weight)
+            curr_keyframe_pose_gs2 = poses_dict[kf_name]
+            msg = f"🟢{i}-Trained local_gs for {gs_nbr_itrs} iterations"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt); _t = time.time()
+            GaussiansHandling.turn_gaussians_to_ply(local_gaussians, f"{gs2s_dir_path}/gs2_{kf_vrsn}.ply")
+            
+            # After first refinement make the gs iterations less
+            gs_nbr_itrs=gs_nbr_itrs2
+            kf_render_final, _ = GaussiansHandling.render_gs_pic(*local_gaussians, curr_keyframe_pose_gs2, intrins_gs2, CAM_W, CAM_H) # °°°°°°°
+
+            # On the last KF, update the desired pose once using dif_rendring on local-gs
+            if is_last_kf:
+                _t = time.time()
+                des_pose_gs2, _ = PosesHandling.optimize_keyframe_pose(des_pose_gs2, des0_img, local_gaussians, intrins_gs2, CAM_W, CAM_H, iterations=des_refi_itrs, frame_mask=des0_mask, downscale=1)
+                is_last_kf = False
+                msg = f"🟢{i}-Refined des0 pose with diffrntl_rndring"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt); _t = time.time()
+                MyUtils.save_arrays_to_npy(f"{case_test_path}/des_pose_gs2_dvs.npy", 0, des_pose_gs2)
+
+            # Render the new des img and send it to the servo loop
+            des_img, des_depth = GaussiansHandling.render_gs_pic(*local_gaussians, des_pose_gs2, intrins_gs2, CAM_W, CAM_H)
+            des_mask = ImageHandling.get_mask_frm_depth(des_depth)
+            ImageHandling.save_img(des_img, f"des{i}", des_imgs_path)
+            des_img_queue.put([des_img, des_mask]); des_img_event.set()
+            msg = f"🟢{i}-Render new des_img and send it to servo loop"; dt = time.time() - _t; print(msg); log_to_table(msg, "gs", dt)
+
+            # Update last-kf infos for the next PnP (z-corrected cloud, back in the cam frame of this kf)
+            last_kf_cloud_cam = LinAlgeb.transform_points_to_world(all_moge_points, np.linalg.inv(curr_keyframe_pose_gs2))
+            last_kf_pose = curr_keyframe_pose_gs2
+            last_keyframe = curr_keyframe
+            last_kf_moge_mask = moge_mask
+            init = False
+
+
+            # Saving all results infos ____________________
+            ImageHandling.save_img(matches_cloud_img, f"1_matches_cloud_img", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(final_mask, f"2_final_mask", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(clouds_img_init, f"3_clouds_img_init", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(clouds_img_after, f"4_clouds_img_after", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(curr_keyframe, f"5_original_keyframe", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(kf_render_pnp, f"6_kf_render_pnp", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(curr_keyframe, f"7_original_keyframe", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(kf_render_diffrntl, f"8_kf_render_diffrntl", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(kf_render_merge, f"9_kf_render_merge", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(kf_render_final, f"10_kf_render_final", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(curr_keyframe, f"11_original_keyframe", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(des_render_merge, f"12_des_render_merge", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(des_img, f"13_des_render_final", f"{gs_results_path}/kf_{kf_vrsn}")
+            ImageHandling.save_img(des0_img, f"14_des0", f"{gs_results_path}/kf_{kf_vrsn}")
+            MyUtils.save_arrays_to_npy(f"{gs_results_path}/kf_{kf_vrsn}/15_poses.npy", 0, poses_dict)
+            GaussiansHandling.turn_gaussians_to_ply(local_gaussians, f"{gs_results_path}/kf_{kf_vrsn}/16_gaussians.ply")
+
+            MyUtils.cleanup()
+
+            if stop_event.is_set():
+                break
+
+    except Exception as error:
+        error_traceback = traceback.format_exc()
+        print(f"Error in GS loop: {error}")
+        print(error_traceback)
+        shared["stop"] = True
+        stop_event.set()
+        save_case_error(new_case_test_path, "local_gs_loop", error_traceback)
+        MyUtils.cleanup()
+        raise
+
+    finally:
+        stop_event.set()
+        des_img_queue.cancel_join_thread() # don't block exit on unread des images
+        des_img_event.set()
+
+
+"""
+
+

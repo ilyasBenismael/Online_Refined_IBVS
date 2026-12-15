@@ -691,6 +691,7 @@ def find_first_curve_difference(
 
 
 
+
 def save_representation_comparison_plots(
     base_dir, scene_name, parent_nbr, lvl, case_nbr,
     xlim=(0, 900),             # (x_min, x_max) for all plots, or None = auto
@@ -699,8 +700,12 @@ def save_representation_comparison_plots(
     """
     Compare No refinement, 3DGS, Mesh, and Cloud for one test case.
 
-    Saves the 2D-error plot and the 8-subplot velocity figure into:
+    Saves the 2D-error plot and the velocity figure into:
         <base_dir>/<scene>/<scene>_case<parent>/represenations_comparison/
+
+    Velocity figure layout: 2 rows x 4 columns. Top row = linear velocities,
+    bottom row = angular velocities. One column per representation
+    (left to right: No refinement, Mesh, Cloud, 3DGS).
 
     Any of xlim / linear_ylim / angular_ylim left as None is computed
     automatically as the full min/max range of all four representations,
@@ -710,49 +715,66 @@ def save_representation_comparison_plots(
     Requires: os, numpy as np, matplotlib.pyplot as plt,
               from matplotlib.patches import Rectangle
     """
+
     representation_settings = {
         "No refinement": {
             "folder_suffix": "init",
-            "filename": "des0_ibvs_infos.npy",
+            # Tried in order; the first one found is loaded.
+            "filenames": ["des0_ibvs_infos.npy", "ibvs_infos.npy"],
         },
         "3DGS": {
             "folder_suffix": "gs",
-            "filename": IBVS_INFOS_FILENAME,
+            "filenames": [IBVS_INFOS_FILENAME],
         },
         "Mesh": {
             "folder_suffix": "mesh",
-            "filename": IBVS_INFOS_FILENAME,
+            "filenames": [IBVS_INFOS_FILENAME],
         },
         "Cloud": {
             "folder_suffix": "cloud",
-            "filename": IBVS_INFOS_FILENAME,
-        },
+            "filenames": [IBVS_INFOS_FILENAME],
+        }}
+
+    end_iteration_override = {
+        "Mesh": 1350,
+        "Cloud": 1500,
     }
 
     parent_case_path = os.path.join(
-        base_dir, scene_name, f"{scene_name}_case{parent_nbr}"
-    )
+        base_dir, scene_name, f"{scene_name}_case{parent_nbr}")
     tag = f"{scene_name.capitalize()} L{lvl} case {case_nbr}"
     file_prefix = f"L{lvl}_case{case_nbr}"
     comparison_data = {}
 
     for representation, settings in representation_settings.items():
-        ibvs_infos_path = os.path.join(
+        case_folder = os.path.join(
             parent_case_path,
             f"level_{lvl}",
-            f"case_{case_nbr}_{settings['folder_suffix']}",
-            settings["filename"],
-        )
+            f"case_{case_nbr}_{settings['folder_suffix']}")
 
-        if not os.path.isfile(ibvs_infos_path):
+        # Pick the first candidate filename that exists.
+        ibvs_infos_path = None
+        for filename in settings["filenames"]:
+            candidate = os.path.join(case_folder, filename)
+            if os.path.isfile(candidate):
+                ibvs_infos_path = candidate
+                break
+
+        if ibvs_infos_path is None:
             print(
-                f"[skip] {tag}: {representation} IBVS file not found: "
-                f"{ibvs_infos_path}"
-            )
+                f"[skip] {tag}: {representation} IBVS file not found in "
+                f"{case_folder} (tried: {', '.join(settings['filenames'])})")
             return
 
-        ibvs_infos = np.load(ibvs_infos_path, allow_pickle=True).item()
-
+        try:
+            ibvs_infos = np.load(ibvs_infos_path, allow_pickle=True).item()
+        except (EOFError, ValueError, OSError) as error:
+            print(
+                f"[skip] {tag}: {representation} file is empty or corrupted: "
+                f"{ibvs_infos_path} ({type(error).__name__}: {error})"
+            )
+            return
+    
         # Init entries are [error, condition, velocity, matches, pose].
         # Add the missing pose_error slot to match the regular layout.
         if representation == "No refinement":
@@ -762,8 +784,12 @@ def save_representation_comparison_plots(
                 info = list(info)
 
                 if len(info) == 5:
+                    # Old init layout: [error, cond_nbr, velocity, matches, pose]
                     error, cond_nbr, velocity, matches, pose = info
                     info = [error, None, cond_nbr, velocity, matches, pose]
+                elif len(info) == 7:
+                    # New layout: [..., pose, timestamp]. Drop the timestamp.
+                    info = info[:6]
                 elif len(info) != 6:
                     print(
                         f"[skip] {tag}: unexpected No refinement entry "
@@ -779,10 +805,21 @@ def save_representation_comparison_plots(
             ibvs_infos
         )
 
+        iterations = np.asarray(iterations)
+        errors_2d = np.asarray(errors_2d)
+        velocities = np.asarray(velocities)
+
+        # Keep only iterations <= the limit; anything beyond it is ignored.
+        if representation in end_iteration_override:
+            keep = iterations <= end_iteration_override[representation]
+            iterations = iterations[keep]
+            errors_2d = errors_2d[keep]
+            velocities = velocities[keep]
+
         comparison_data[representation] = {
-            "iterations": np.asarray(iterations),
-            "errors_2d": np.asarray(errors_2d),
-            "velocities": np.asarray(velocities),
+            "iterations": iterations,
+            "errors_2d": errors_2d,
+            "velocities": velocities,
         }
 
     comparison_dir = os.path.join(
@@ -911,27 +948,21 @@ def save_representation_comparison_plots(
     else:
         ANGULAR_YLIM = shared_ylim([3, 4, 5])
 
-    # Each representation's linear and angular subplots are grouped together.
-    # A narrow spacer column separates the two representation boxes of a row.
-    figure = plt.figure(figsize=(22, 11))
+    # Layout: one column per representation (left to right: No refinement,
+    # Mesh, Cloud, 3DGS). Top row = linear, bottom row = angular.
+    column_order = ["No refinement", "Mesh", "Cloud", "3DGS"]
+
+    figure = plt.figure(figsize=(26, 9))
     grid = figure.add_gridspec(
         nrows=2,
-        ncols=5,
-        width_ratios=[1, 1, 0.02, 1, 1],
-        left=0.05,
-        right=0.985,
+        ncols=4,
+        left=0.04,
+        right=0.99,
         bottom=0.09,
-        top=0.86,
-        wspace=0.25,
-        hspace=0.55,
-    )
+        top=0.88,      # leaves room above for the representation name
+        wspace=0.20,   # horizontal gap between representations (raise for more)
+        hspace=0.350)
 
-    subplot_positions = {
-        "No refinement": (0, 0),
-        "3DGS": (0, 3),
-        "Mesh": (1, 0),
-        "Cloud": (1, 3),
-    }
     display_names = {
         "No refinement": "No refinement",
         "3DGS": "3DGS",
@@ -941,13 +972,13 @@ def save_representation_comparison_plots(
 
     axes_by_representation = {}
 
-    for representation, (row, first_col) in subplot_positions.items():
+    for column, representation in enumerate(column_order):
         data = comparison_data[representation]
         iterations = data["iterations"]
         velocities = data["velocities"]
 
-        linear_axis = figure.add_subplot(grid[row, first_col])
-        angular_axis = figure.add_subplot(grid[row, first_col + 1])
+        linear_axis = figure.add_subplot(grid[0, column])
+        angular_axis = figure.add_subplot(grid[1, column])
         axes_by_representation[representation] = (linear_axis, angular_axis)
 
         for component_index, label, color in linear_components:
@@ -957,8 +988,7 @@ def save_representation_comparison_plots(
                 label=label,
                 color=color,
                 linewidth=0.9,
-                alpha=0.9,
-            )
+                alpha=0.9)
 
         for component_index, label, color in angular_components:
             angular_axis.plot(
@@ -986,13 +1016,16 @@ def save_representation_comparison_plots(
             )
             # Mark where this representation's IBVS run ended
             # (not drawn if it falls outside the fixed x range).
+
+            end_iteration = end_iteration_override.get(
+                representation, float(np.max(iterations)))
             axis.axvline(
-                float(np.max(iterations)),
+                end_iteration,
                 color="gray",
                 linestyle="--",
                 linewidth=0.8,
-                alpha=0.8,
-            )
+                alpha=0.8,)
+            
             axis.grid(True, linestyle="--", alpha=0.3)
             axis.legend(fontsize=8)
             axis.set_xlabel("IBVS iteration")
@@ -1000,398 +1033,53 @@ def save_representation_comparison_plots(
             # Same x range in all subplots.
             axis.set_xlim(X_MIN, X_MAX)
 
-    # Draw once so tick labels, axis labels and titles have real extents.
-    figure.canvas.draw()
-    renderer = figure.canvas.get_renderer()
-    to_figure = figure.transFigure.inverted()
 
-    pad = 0.010          # padding around the content inside the box
-    label_space = 0.035  # room at the top of the box for the representation name
 
-    for representation, (linear_axis, angular_axis) in axes_by_representation.items():
-        # Tight boxes include ticks, tick labels, axis labels and titles.
-        boxes = [
-            axis.get_tightbbox(renderer).transformed(to_figure)
-            for axis in (linear_axis, angular_axis)
-        ]
 
-        box_left = min(b.x0 for b in boxes) - pad
-        box_right = max(b.x1 for b in boxes) + pad
-        box_bottom = min(b.y0 for b in boxes) - pad
-        box_top = max(b.y1 for b in boxes) + pad + label_space
-
-        figure.add_artist(
-            Rectangle(
-                (box_left, box_bottom),
-                box_right - box_left,
-                box_top - box_bottom,
-                transform=figure.transFigure,
-                fill=False,
-                edgecolor="black",
-                linewidth=1.2,
-            )
-        )
-        figure.text(
-            (box_left + box_right) / 2,
-            box_top - label_space / 2 - pad / 2,
-            display_names[representation],
-            ha="center",
-            va="center",
-            fontsize=13,
-            fontweight="bold",
-        )
-
-    # No overall title.
-    figure.savefig(
-        os.path.join(
-            comparison_dir,
-            f"{file_prefix}_velocities_4_representations.png",
-        ),
-        dpi=300,
-        bbox_inches="tight",
-    )
-    plt.close(figure)
-
-    print(f"Representation comparison plots saved to: {comparison_dir}")
-    """
-    Compare No refinement, 3DGS, Mesh, and Cloud for one test case.
-
-    Saves the 2D-error plot and the 8-subplot velocity figure into:
-        <base_dir>/<scene>/<scene>_case<parent>/represenations_comparison/
-
-    Any of xlim / linear_ylim / angular_ylim left as None is computed
-    automatically from the data of all four representations.
-
-    Requires: os, numpy as np, matplotlib.pyplot as plt,
-              from matplotlib.patches import Rectangle
-    """
-    representation_settings = {
-        "No refinement": {
-            "folder_suffix": "init",
-            "filename": "des0_ibvs_infos.npy",
-        },
-        "3DGS": {
-            "folder_suffix": "gs",
-            "filename": IBVS_INFOS_FILENAME,
-        },
-        "Mesh": {
-            "folder_suffix": "mesh",
-            "filename": IBVS_INFOS_FILENAME,
-        },
-        "Cloud": {
-            "folder_suffix": "cloud",
-            "filename": IBVS_INFOS_FILENAME,
-        },
-    }
-
-    parent_case_path = os.path.join(
-        base_dir, scene_name, f"{scene_name}_case{parent_nbr}"
-    )
-    tag = f"{scene_name.capitalize()} L{lvl} case {case_nbr}"
-    file_prefix = f"L{lvl}_case{case_nbr}"
-    comparison_data = {}
-
-    for representation, settings in representation_settings.items():
-        ibvs_infos_path = os.path.join(
-            parent_case_path,
-            f"level_{lvl}",
-            f"case_{case_nbr}_{settings['folder_suffix']}",
-            settings["filename"],
-        )
-
-        if not os.path.isfile(ibvs_infos_path):
-            print(
-                f"[skip] {tag}: {representation} IBVS file not found: "
-                f"{ibvs_infos_path}"
-            )
-            return
-
-        ibvs_infos = np.load(ibvs_infos_path, allow_pickle=True).item()
-
-        # Init entries are [error, condition, velocity, matches, pose].
-        # Add the missing pose_error slot to match the regular layout.
-        if representation == "No refinement":
-            normalized_infos = {}
-
-            for iteration, info in ibvs_infos.items():
-                info = list(info)
-
-                if len(info) == 5:
-                    error, cond_nbr, velocity, matches, pose = info
-                    info = [error, None, cond_nbr, velocity, matches, pose]
-                elif len(info) != 6:
-                    print(
-                        f"[skip] {tag}: unexpected No refinement entry "
-                        f"length at iteration {iteration}: {len(info)}"
-                    )
-                    return
-
-                normalized_infos[iteration] = info
-
-            ibvs_infos = normalized_infos
-
-        iterations, errors_2d, velocities = extract_2d_errors_and_velocities(
-            ibvs_infos
-        )
-
-        comparison_data[representation] = {
-            "iterations": np.asarray(iterations),
-            "errors_2d": np.asarray(errors_2d),
-            "velocities": np.asarray(velocities),
-        }
-
-    comparison_dir = os.path.join(
-        parent_case_path, "represenations_comparison"
-    )
-    os.makedirs(comparison_dir, exist_ok=True)
-
-    # Compare each 2D-error curve with the 3DGS curve.
-    gs_data = comparison_data["3DGS"]
-
-    for representation, data in comparison_data.items():
-        if representation == "3DGS":
-            continue
-
-        first_difference, difference_value = find_first_curve_difference(
-            gs_data["iterations"],
-            gs_data["errors_2d"],
-            data["iterations"],
-            data["errors_2d"],
-            tolerance=1e-8,
-        )
-
-        if first_difference is None:
-            print(
-                f"{tag}: {representation} and 3DGS 2D-error curves "
-                "are identical over all common iterations."
-            )
-        else:
-            print(
-                f"{tag}: {representation} first differs from 3DGS at "
-                f"iteration {first_difference}; "
-                f"absolute difference = {difference_value:.12e}"
-            )
-
-    # Shared x range over all 4 representations (fixed if given as a parameter)
-    if xlim is not None:
-        X_MIN, X_MAX = float(xlim[0]), float(xlim[1])
-    else:
-        all_iterations = np.concatenate(
-            [d["iterations"] for d in comparison_data.values()]
-        )
-        X_MIN = float(np.min(all_iterations))
-        X_MAX = float(np.max(all_iterations))
-        if X_MIN == X_MAX:
-            X_MAX = X_MIN + 1
-
-    # Save the 2D feature-error comparison.
-    plt.figure(figsize=(10, 6))
-
-    for representation, data in comparison_data.items():
-        plt.plot(
-            data["iterations"],
-            data["errors_2d"],
-            label=representation,
-            linewidth=1.1,
-            alpha=0.9,
-        )
-
-    plt.xlim(X_MIN, X_MAX)
-    plt.xlabel("IBVS iteration")
-    plt.ylabel("2D feature error")
-    plt.title(f"{tag}: 2D feature error")
-    plt.grid(True, linestyle="--", alpha=0.35)
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(
-        os.path.join(comparison_dir, f"{file_prefix}_2d_comparison.png"),
-        dpi=300,
-        bbox_inches="tight",
-    )
-    plt.close()
-
-    # One color per velocity component.
-    linear_components = [
-        (0, r"$v_x$", "tab:blue"),
-        (1, r"$v_y$", "tab:orange"),
-        (2, r"$v_z$", "tab:green"),
-    ]
-    angular_components = [
-        (3, r"$\omega_x$", "tab:red"),
-        (4, r"$\omega_y$", "tab:purple"),
-        (5, r"$\omega_z$", "tab:brown"),
-    ]
-
-    def shared_ylim(component_indices, q=99.5, margin=0.15):
-        # Symmetric range from a high percentile of |v|, so a few spikes
-        # don't flatten the converged part of the curves.
-        # Spikes beyond the range are clipped at the plot edge.
-        values = np.concatenate(
-            [
-                np.asarray(d["velocities"])[:, component_indices].ravel()
-                for d in comparison_data.values()
-            ]
-        )
-        bound = float(np.nanpercentile(np.abs(values), q)) * (1 + margin)
-        if not np.isfinite(bound) or bound == 0:
-            bound = 1.0
-        return -bound, bound
-
-    # Fixed y-ranges, identical for all subplots of the same kind.
-    # Given as parameters, or derived once from all four representations.
-    LINEAR_YLIM = (
-        tuple(linear_ylim) if linear_ylim is not None else shared_ylim([0, 1, 2])
-    )
-    ANGULAR_YLIM = (
-        tuple(angular_ylim) if angular_ylim is not None else shared_ylim([3, 4, 5])
-    )
-
-    # Each representation's linear and angular subplots are grouped together.
-    # A narrow spacer column separates the two representation boxes of a row.
-    figure = plt.figure(figsize=(22, 11))
-    grid = figure.add_gridspec(
-        nrows=2,
-        ncols=5,
-        width_ratios=[1, 1, 0.02, 1, 1],
-        left=0.05,
-        right=0.985,
-        bottom=0.09,
-        top=0.86,
-        wspace=0.25,
-        hspace=0.55,
-    )
-
-    subplot_positions = {
-        "No refinement": (0, 0),
-        "3DGS": (0, 3),
-        "Mesh": (1, 0),
-        "Cloud": (1, 3),
-    }
-    display_names = {
-        "No refinement": "No refinement",
-        "3DGS": "3DGS",
-        "Mesh": "Mesh",
-        "Cloud": "Cloud",
-    }
-
-    axes_by_representation = {}
-
-    for representation, (row, first_col) in subplot_positions.items():
-        data = comparison_data[representation]
-        iterations = data["iterations"]
-        velocities = data["velocities"]
-
-        linear_axis = figure.add_subplot(grid[row, first_col])
-        angular_axis = figure.add_subplot(grid[row, first_col + 1])
-        axes_by_representation[representation] = (linear_axis, angular_axis)
-
-        for component_index, label, color in linear_components:
-            linear_axis.plot(
-                iterations,
-                velocities[:, component_index],
-                label=label,
-                color=color,
-                linewidth=0.9,
-                alpha=0.9,
-            )
-
-        for component_index, label, color in angular_components:
-            angular_axis.plot(
-                iterations,
-                velocities[:, component_index],
-                label=label,
-                color=color,
-                linewidth=0.9,
-                alpha=0.9,
-            )
-
-        linear_axis.set_ylim(*LINEAR_YLIM)
-        angular_axis.set_ylim(*ANGULAR_YLIM)
-
-        linear_axis.set_title("Linear velocities", fontsize=11, pad=6)
-        angular_axis.set_title("Angular velocities", fontsize=11, pad=6)
-
-        for axis in (linear_axis, angular_axis):
-            axis.axhline(
-                y=0.0,
-                color="black",
-                linestyle=":",
-                linewidth=0.7,
-                alpha=0.7,
-            )
-            # Mark where this representation's IBVS run ended
-            # (not drawn if it falls outside the fixed x range).
-            axis.axvline(
-                float(np.max(iterations)),
-                color="gray",
-                linestyle="--",
-                linewidth=0.8,
-                alpha=0.8,
-            )
-            axis.grid(True, linestyle="--", alpha=0.3)
-            axis.legend(fontsize=8)
-            axis.set_xlabel("IBVS iteration")
-
-            # Same x range in all subplots.
-            axis.set_xlim(X_MIN, X_MAX)
 
     # Draw once so tick labels, axis labels and titles have real extents.
     figure.canvas.draw()
     renderer = figure.canvas.get_renderer()
     to_figure = figure.transFigure.inverted()
 
-    pad = 0.010          # padding around the content inside the box
-    label_space = 0.035  # room at the top of the box for the representation name
+    label_gap = 0.015  # gap between the top subplot title and the name
 
     for representation, (linear_axis, angular_axis) in axes_by_representation.items():
         # Tight boxes include ticks, tick labels, axis labels and titles.
         boxes = [
             axis.get_tightbbox(renderer).transformed(to_figure)
-            for axis in (linear_axis, angular_axis)
-        ]
+            for axis in (linear_axis, angular_axis)]
 
-        box_left = min(b.x0 for b in boxes) - pad
-        box_right = max(b.x1 for b in boxes) + pad
-        box_bottom = min(b.y0 for b in boxes) - pad
-        box_top = max(b.y1 for b in boxes) + pad + label_space
+        center_x = (min(b.x0 for b in boxes) + max(b.x1 for b in boxes)) / 2
+        top_y = max(b.y1 for b in boxes)
 
-        figure.add_artist(
-            Rectangle(
-                (box_left, box_bottom),
-                box_right - box_left,
-                box_top - box_bottom,
-                transform=figure.transFigure,
-                fill=False,
-                edgecolor="black",
-                linewidth=1.2,
-            )
-        )
         figure.text(
-            (box_left + box_right) / 2,
-            box_top - label_space / 2 - pad / 2,
+            center_x,
+            top_y + label_gap,
             display_names[representation],
             ha="center",
-            va="center",
+            va="bottom",
             fontsize=13,
-            fontweight="bold",
-        )
+            fontweight="bold")
+
 
     # No overall title.
     figure.savefig(
         os.path.join(
             comparison_dir,
-            f"{file_prefix}_velocities_4_representations.png",
-        ),
+            f"{file_prefix}_velocities_4_representations.png"),
         dpi=300,
-        bbox_inches="tight",
-    )
+        bbox_inches="tight")
     plt.close(figure)
 
     print(f"Representation comparison plots saved to: {comparison_dir}")
+
+
+
+
+
+
     
-
-
-
 
 # Main PIPELINE  =======================================================================================================
 
@@ -3137,7 +2825,8 @@ def main():
                         scene_name=scene_name,
                         parent_nbr=parent_nbr,
                         lvl=lvl,
-                        case_nbr=case_nbr)
+                        case_nbr=case_nbr, 
+                        xlim=(0, 1600), linear_ylim=(-0.35, 0.35), angular_ylim=(-0.065, 0.065))
     return            
     #"""
 
