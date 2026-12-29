@@ -32,7 +32,7 @@ from utils.mesh_handling import MeshHandling
 from utils.my_utils import MyUtils
 from utils.poses_handling import PosesHandling
 from utils.incremental_tsdf import IncrementalTSDFMesher
-from utils.track_des0_matches import track_des0_matches
+import scripts.utils.des0.des0_tracker as tracker
 
 from moge.model.v2 import MoGeModel as MoGeModelV2
 from moge.model.v3 import MoGeModel as MoGeModelV3
@@ -48,19 +48,19 @@ from modules.xfeat import XFeat
 
 # Main params
 
-"""
+#"""
 scene_name = "playroom"
 case_nbr = 1
 CAM_W, CAM_H = 1264, 832
 init_img_gs1_name = init_img_name_sfm1 = "DSC05576.jpg"
-"""
-
 #"""
+
+"""
 scene_name = "livingroom"
 case_nbr = 1
 CAM_W, CAM_H = 1557, 1038
 init_img_gs1_name = init_img_name_sfm1 = "DSCF4956.JPG"
-#"""
+"""
 
 """
 scene_name = "thehouse"
@@ -1269,7 +1269,7 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussi
 
             # Notify GS_Loop if it's a keyframe
             if i % 20 == 0:
-                send_refinement = (pxl_error < pxl_err_to_refi) and (not last_kf_sent) # 
+                send_refinement = (pxl_error < pxl_err_to_refi) and (not last_kf_sent)
 
                 if send_refinement or validate_keyframe(last_kf_kpts, last_kf_desc, cur_kpts, cur_desc, xfeat_model, ibvs_itr_nbr=i, kf_motion_nbr_features=kf_motion_nbr_features, motion_thresh_ratio=kf_motion_ratio):
                     last_keyframe = cur_gs1_img
@@ -1349,7 +1349,7 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussi
                 break            
 
             #"""
-            # Stop when the best median error has not improved by at least 2% over 1,500 iterations
+            # Stop when the best median error has not improved by at least 2% over 1500 iterations
             n_errors = len(pxl_errors)
             # we calculate the median error for every last 50 iters
             if n_errors >= 50 and n_errors % 50 == 0:
@@ -1363,6 +1363,431 @@ def dyna_ibvs_loop(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussi
                     last_progress_count = n_errors
 
                 # if more 1K iterations executed without no median update we stop    
+                elif n_errors - last_progress_count >= 1500:
+                    msg = f"🔵{i}- IBVS Stagnation detected"
+                    save_case_error(new_case_test_path, "ibvs_loop", msg)
+                    print(msg)
+                    return
+            #"""
+
+
+    except Exception as error:
+        error_traceback = traceback.format_exc()
+        print(f"Error in GS loop: {error}")
+        print(error_traceback)
+        shared["stop"] = True
+        stop_event.set()
+        save_case_error(new_case_test_path, "ibvs_loop", error_traceback)
+        raise
+
+
+    # dyna_ibvs_loop
+    finally:
+        stop_event.set()
+        kf_event.set()
+        kf_queue.cancel_join_thread()      # don't block exit on unread keyframes
+        try:
+            MyUtils.save_accumulated_arrays(ibvs_infos_npy_path, ibvs_infos_storage)
+            ibvs_infos_storage.clear()
+        except Exception as save_error:
+            print(f"Could not save accumulated IBVS results: {save_error}")
+
+
+
+
+
+
+
+
+def dyna_ibvs_loop_fixed_features(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussians1, init_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_gs1, fy_gs1, new_case_test_path) :
+    """Run dynamic IBVS with desired feature identities fixed until refinement.
+
+    Inputs: Same worker state, scene, poses, images, focal lengths and case
+        directory as dyna_ibvs_loop.
+    Output: None. Saves the trajectory and signals the other worker on exit.
+    """
+
+    try:
+
+        # update again the paths inside this process, cuz this parallel process creates its own environement
+        # and didn't take into consid the changes that were done in the global_pahts (it's for an old envirnmnt)
+        update_case_paths(new_case_test_path)
+
+        # keyframe params
+        kf_motion_ratio = 0.03    # 3% of img_W
+        kf_motion_nbr_features = 100
+        pxl_err_to_refi = 0.1 # ibvs err to apply des0 refinement
+        pxl_err_to_morekf = 0.1 # ibvs err to make kf selection more frequent
+        new_kf_motion_ratio = 0.005 # 0.5% of img_W
+        cossim_thresh = 0.83
+        lambda_gain = 0.1
+        ibvs_nbr_features = 25
+
+        msg = f"🔵Ibvs_loop launched"; print(msg); log_to_table(msg, 'ibvs', 0); _t = time.time()
+
+        # Loading gs1
+        intrins_gs1 = PosesHandling.get_intrins_gs(gs1_sfm_path)
+        last_kf_sent = False
+
+        # get des0 kpnts
+        xfeat_model = get_xfeat_model()
+        des_kpts, des_desc = get_xfeat_kpts(des_img, xfeat_model)
+        last_kf_kpts, last_kf_desc = get_xfeat_kpts(init_img, xfeat_model)
+        dists_cur = dists_des = None
+        tracks = {}
+
+        # init vars
+        pxl_error = pose_error = None
+        ibvs_infos_storage = {}
+        pxl_errors = []
+        i = des_vrsn =convergence_count = 0
+        cur_pose_gs1 = init_pose_gs1
+        last_keyframe = init_img
+        ibvs_tools = IbvsTools(CAM_W, CAM_H, fx_gs1, fy_gs1)
+        best_median_error = None
+        last_progress_count = 0
+        des_mask = MyUtils.load_frst_dict_np_elmnt(des_masks_path)
+
+        # loading moge infos
+        moge_model2 = MoGeModelV2.from_pretrained("microsoft/moge-2-vits-normal").to("cuda")
+        fov_x_rad = 2 * np.arctan(CAM_W / (2 * fx_gs1))
+        fov_x_deg = np.rad2deg(fov_x_rad)
+
+
+        msg = f"🔵Loaded xfeat and gs1"; dt = time.time()-_t; _t = time.time()
+        print(msg); log_to_table(msg, 'ibvs', dt)
+
+        while not stop_event.is_set():
+            i+=1; _t = time.time()
+
+            # Check if GS_loop got us new des_img, then update it
+            while not des_img_queue.empty():
+                des_img_infos = des_img_queue.get()
+                des_img = des_img_infos[0]; des_mask = des_img_infos[1]; des_vrsn += 1
+                des_kpts, des_desc = get_xfeat_kpts(des_img, xfeat_model)
+                dists_des = None
+                tracks.clear()
+                convergence_count = 0
+                msg = f"🔵🔵{i}-Got new des_img({des_vrsn})"; print(msg); log_to_table(msg, 'ibvs', 0)
+
+            # Render new cur_gs_pic and get its depth_map
+            cur_gs1_img, _ = GaussiansHandling.render_gs_pic(*gaussians1, T=cur_pose_gs1, K=intrins_gs1, W=CAM_W, H=CAM_H)
+
+            # 1 - Match current_gs1_frame with des_img
+            cur_kpts, cur_desc = ibvs_tools.get_xfeat_kpts(cur_gs1_img)
+            matches_cur, matches_des, dists_cur, dists_des = ibvs_tools.fixed_feature_matching(
+                cur_gs1_img, des_img, tracks, max_matches=ibvs_nbr_features,
+                min_cossim=cossim_thresh, mask2=des_mask, img1_kpts=cur_kpts,
+                img1_desc=cur_desc, img2_kpts=des_kpts, img2_desc=des_desc)
+
+
+            # Notify GS_Loop if it's a keyframe
+            if i % 20 == 0:
+                send_refinement = (pxl_error is not None and pxl_error < pxl_err_to_refi) and (not last_kf_sent)
+
+                if send_refinement or validate_keyframe(last_kf_kpts, last_kf_desc, cur_kpts, cur_desc, xfeat_model, ibvs_itr_nbr=i, kf_motion_nbr_features=kf_motion_nbr_features, motion_thresh_ratio=kf_motion_ratio):
+                    last_keyframe = cur_gs1_img
+                    last_kf_kpts = cur_kpts
+                    last_kf_desc = cur_desc
+                    kf_queue.put([last_keyframe, cur_pose_gs1.copy(), send_refinement]) # send_refi true or false based on last kf or not
+
+                    if send_refinement:
+                        last_kf_sent = True
+                    kf_event.set()
+                    label = "Refinement KF" if send_refinement else "Keyframe"
+                    msg = f"🔵🔵{i}-{label} was found and sent to gsloop"
+                    print(msg); log_to_table(msg, 'ibvs', 0)
+
+
+            # Get ibvs depth map each 50 itrs
+            if((i==1) or (i % 50 == 0)):
+                _t = time.time()
+                _, _, all_moge_points_cam, _, _, _, _ = GaussiansHandling.get_moge_points(
+                cur_gs1_img, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model2, use_fp16_bool=True)
+                cur_gs1_depth_map = all_moge_points_cam[:, :, 2].copy()
+                dt = time.time()-_t;  print(f"🔵{i}-ibvs depth in {dt:.3f} s")
+            if len(matches_cur) < 4:
+                convergence_count = 0
+                msg = f"🔵{i}-Holding pose: {len(matches_cur)} current matches"
+                print(msg); log_to_table(msg, "ibvs", time.time() - _t)
+                if i >= max_ibvs_nbr_itrs_init:
+                    raise RuntimeError("Iteration limit reached while recovering fixed features")
+                continue
+
+            Ss_star = ibvs_tools.get_Ss_from_uv(matches_des)
+            Ss_cur = ibvs_tools.get_Ss_from_uv(matches_cur)
+            Ss_Z_cur = ibvs_tools.get_feats_depth(matches_cur, cur_gs1_depth_map)
+
+            # 3 - Get the error vector
+            errors = ibvs_tools.getting_errors(Ss_cur, Ss_star)
+            errors = np.asarray(errors, dtype=float).reshape(-1)
+            pxl_error = np.linalg.norm(errors); pxl_errors.append(pxl_error)
+            pose_error = LinAlgeb.pose_distance(cur_pose_gs1, gt_des_pose_gs1)
+
+            if pxl_error < pxl_err_to_morekf :
+                kf_motion_ratio = new_kf_motion_ratio
+
+            # 4 - Get the intr matrix & its pseudo_inv & calc V with control law
+            L = ibvs_tools.get_interaction_matrix(len(matches_cur), Ss_cur, Ss_Z_cur, 1)
+            L_psinv = get_inter_mat_pseudo_inverse(L)
+            V = - lambda_gain * (L_psinv @ errors)
+
+            # 5 - Update cur_cam_pose and update visualization
+            cur_pose_gs1 = ibvs_tools.update_cam_pose(cur_pose_gs1, V, dt_ibvs)
+
+            # Save the information of the current iteration
+            cond_nbr = LinAlgeb.get_mat_condition_number(L)
+            ibvs_infos = [pxl_error, pose_error, cond_nbr, V, [matches_cur, matches_des], cur_pose_gs1, time.time()]
+            MyUtils.accumulate_array(ibvs_infos_storage, i, ibvs_infos)
+
+            msg = f"🔵{i}-IBVS: 2d_err:{pxl_error:.4f} | des_img({des_vrsn})"; dt = time.time()-_t
+            if (i % 50) == 0:
+                log_to_table(msg, "ibvs", dt); print(msg)
+                cur_mtch_gs_img = ImageHandling.draw_matches(matches_cur, matches_des, cur_gs1_img, des_img)
+                ImageHandling.save_img(cur_mtch_gs_img, i, matches_frames_path)
+                MyUtils.cleanup()
+
+            # Check convergance if 2 successive itrs are below trshhld
+            if pxl_error < ibvs_pxl_error_conv:
+                convergence_count += 1
+            else:
+                convergence_count = 0
+            if convergence_count >= 2:
+                stop_event.set()
+                kf_event.set()
+                break
+
+            #"""
+            # Stop when the best median error has not improved by at least 2% over 1500 iterations
+            n_errors = len(pxl_errors)
+            # we calculate the median error for every last 50 iters
+            if n_errors >= 50 and n_errors % 50 == 0:
+                median_error = float(np.median(pxl_errors[-50:]))
+                print(f"median={median_error:.5f} best={best_median_error} since_progress={n_errors - last_progress_count}")
+
+                # if this median is 2% better than last ier we set it as best median
+                if (best_median_error is None
+                        or median_error < best_median_error * 0.98):
+                    best_median_error = median_error
+                    last_progress_count = n_errors
+
+                # if more 1K iterations executed without no median update we stop
+                elif n_errors - last_progress_count >= 1500:
+                    msg = f"🔵{i}- IBVS Stagnation detected"
+                    save_case_error(new_case_test_path, "ibvs_loop", msg)
+                    print(msg)
+                    return
+            #"""
+
+
+    except Exception as error:
+        error_traceback = traceback.format_exc()
+        print(f"Error in GS loop: {error}")
+        print(error_traceback)
+        shared["stop"] = True
+        stop_event.set()
+        save_case_error(new_case_test_path, "ibvs_loop", error_traceback)
+        raise
+
+
+    # dyna_ibvs_loop
+    finally:
+        stop_event.set()
+        kf_event.set()
+        kf_queue.cancel_join_thread()      # don't block exit on unread keyframes
+        try:
+            MyUtils.save_accumulated_arrays(ibvs_infos_npy_path, ibvs_infos_storage)
+            ibvs_infos_storage.clear()
+        except Exception as save_error:
+            print(f"Could not save accumulated IBVS results: {save_error}")
+
+
+
+
+
+
+def dyna_ibvs_loop_fixed_depth(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussians1, init_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_gs1, fy_gs1, new_case_test_path) :
+    """Run dynamic IBVS with one median MoGe camera depth from I0.
+
+    Inputs:
+        shared, stop_event, kf_queue, des_img_queue, kf_event: Worker state,
+            queues, and events for exchanging keyframes and desired images.
+        gaussians1, init_pose_gs1, gt_des_pose_gs1: Global scene, initial pose,
+            and reference goal pose.
+        init_img, des_img: Initial real image (I0) and desired image.
+        fx_gs1, fy_gs1: Focal lengths used by the controller and MoGe FoV.
+        new_case_test_path: Directory for this case's logs and trajectory.
+    Output:
+        None. Saves the trajectory and signals the other worker on exit.
+    """
+
+    try:
+
+        # update again the paths inside this process, cuz this parallel process creates its own environement
+        # and didn't take into consid the changes that were done in the global_pahts (it's for an old envirnmnt)
+        update_case_paths(new_case_test_path)
+
+        # keyframe params
+        kf_motion_ratio = 0.03    # 3% of img_W
+        kf_motion_nbr_features = 100
+        pxl_err_to_refi = 0.1 # ibvs err to apply des0 refinement
+        pxl_err_to_morekf = 0.1 # ibvs err to make kf selection more frequent
+        new_kf_motion_ratio = 0.005 # 0.5% of img_W
+        cossim_thresh = 0.83
+        lambda_gain = 0.1
+        ibvs_nbr_features = 25
+
+        msg = f"🔵Ibvs_loop launched"; print(msg); log_to_table(msg, 'ibvs', 0); _t = time.time()
+
+        # Loading gs1
+        intrins_gs1 = PosesHandling.get_intrins_gs(gs1_sfm_path)
+        last_kf_sent = False
+
+        # get des0 kpnts
+        xfeat_model = get_xfeat_model()
+        des_kpts, des_desc = get_xfeat_kpts(des_img, xfeat_model)
+        last_kf_kpts, last_kf_desc = get_xfeat_kpts(init_img, xfeat_model)
+        dists_cur = dists_des = None
+
+        # init vars
+        pxl_error = pose_error = None
+        ibvs_infos_storage = {}
+        pxl_errors = []
+        i = des_vrsn =convergence_count = 0
+        cur_pose_gs1 = init_pose_gs1
+        last_keyframe = init_img
+        ibvs_tools = IbvsTools(CAM_W, CAM_H, fx_gs1, fy_gs1)
+        best_median_error = None
+        last_progress_count = 0
+        des_mask = MyUtils.load_frst_dict_np_elmnt(des_masks_path)
+
+        # loading moge infos
+        moge_model2 = MoGeModelV2.from_pretrained("microsoft/moge-2-vits-normal").to("cuda")
+        fov_x_rad = 2 * np.arctan(CAM_W / (2 * fx_gs1))
+        fov_x_deg = np.rad2deg(fov_x_rad)
+
+
+        msg = f"🔵Loaded xfeat and gs1"; dt = time.time()-_t; _t = time.time()
+        print(msg); log_to_table(msg, 'ibvs', dt)
+
+        while not stop_event.is_set():
+            i+=1; _t = time.time()
+
+            # Check if GS_loop got us new des_img, then update it
+            while not des_img_queue.empty():
+                des_img_infos = des_img_queue.get()
+                des_img = des_img_infos[0]; des_mask = des_img_infos[1]; des_vrsn += 1
+                des_kpts, des_desc = get_xfeat_kpts(des_img, xfeat_model)
+                dists_des = None
+                msg = f"🔵🔵{i}-Got new des_img({des_vrsn})"; print(msg); log_to_table(msg, 'ibvs', 0)
+
+            # Render new cur_gs_pic and get its depth_map
+            cur_gs1_img, _ = GaussiansHandling.render_gs_pic(*gaussians1, T=cur_pose_gs1, K=intrins_gs1, W=CAM_W, H=CAM_H)
+
+            # 1 - Match current_gs1_frame with des_img
+            cur_kpts, cur_desc = ibvs_tools.get_xfeat_kpts(cur_gs1_img)
+            matches_cur, matches_des, dists_cur, dists_des = ibvs_tools.filtered_matching(cur_gs1_img, des_img, max_matches=ibvs_nbr_features, mask2=des_mask, min_cossim=cossim_thresh, img1_kpts=cur_kpts, img1_desc=cur_desc, img2_kpts=des_kpts, img2_desc=des_desc, img1_dist=dists_cur, img2_dist=dists_des)
+
+            # Notify GS_Loop if it's a keyframe
+            if i % 20 == 0:
+                send_refinement = (pxl_error < pxl_err_to_refi) and (not last_kf_sent)
+
+                if send_refinement or validate_keyframe(last_kf_kpts, last_kf_desc, cur_kpts, cur_desc, xfeat_model, ibvs_itr_nbr=i, kf_motion_nbr_features=kf_motion_nbr_features, motion_thresh_ratio=kf_motion_ratio):
+                    last_keyframe = cur_gs1_img
+                    last_kf_kpts = cur_kpts
+                    last_kf_desc = cur_desc
+                    kf_queue.put([last_keyframe, cur_pose_gs1.copy(), send_refinement]) # send_refi true or false based on last kf or not
+
+                    if send_refinement:
+                        last_kf_sent = True
+
+                    kf_event.set()
+                    label = "Refinement KF" if send_refinement else "Keyframe"
+                    msg = f"🔵🔵{i}-{label} was found and sent to gsloop"
+                    print(msg); log_to_table(msg, 'ibvs', 0)
+
+
+            # Stop if we got occluded or got no matches
+            if (len(matches_cur) < 4) :
+                shared["stop"] = True
+                msg = f"!!!!🔵{i}- Not enough matches during ibvs"
+                print(msg); log_to_table(msg, 'ibvs', 0)
+                cur_mtch_gs_img = ImageHandling.draw_matches(matches_cur, matches_des, cur_gs1_img, des_img)
+                ImageHandling.save_img(cur_mtch_gs_img, i, matches_frames_path)
+                raise Exception(f"only {len(matches_cur)} < {ibvs_nbr_features}")
+
+
+            # 2 - Get ss and depth from the matches (to make intr matrix)
+            Ss_star = ibvs_tools.get_Ss_from_uv(matches_des)
+            Ss_cur = ibvs_tools.get_Ss_from_uv(matches_cur)
+
+            # Estimate one depth from the initial real image on iteration 1.
+            if i == 1:
+                points, _, _, _, _, _, _ = GaussiansHandling.get_moge_points(
+                    init_img, fov_x=fov_x_deg, model_reso_lvl=moge_model_reso_lvl,
+                    depth_edge_threshold=moge_depth_edge_threshold,
+                    moge_model=moge_model2, use_fp16_bool=True)
+                z = points[:, 2]
+                valid_z = z[np.isfinite(z) & (z > 0)]
+                if valid_z.size == 0:
+                    raise ValueError("No valid MoGe depth in the initial image")
+                fixed_depth = float(np.median(valid_z))
+            Ss_Z_cur = np.full(len(matches_cur), fixed_depth)
+
+            # 3 - Get the error vector
+            errors = ibvs_tools.getting_errors(Ss_cur, Ss_star)
+            errors = np.asarray(errors, dtype=float).reshape(-1)
+            pxl_error = np.linalg.norm(errors); pxl_errors.append(pxl_error)
+            pose_error = LinAlgeb.pose_distance(cur_pose_gs1, gt_des_pose_gs1)
+
+            if pxl_error < pxl_err_to_morekf :
+                kf_motion_ratio = new_kf_motion_ratio
+
+            # 4 - Get the intr matrix & its pseudo_inv & calc V with control law
+            L = ibvs_tools.get_interaction_matrix(len(matches_cur), Ss_cur, Ss_Z_cur, 1)
+            L_psinv = get_inter_mat_pseudo_inverse(L)
+            V = - lambda_gain * (L_psinv @ errors)
+
+            # 5 - Update cur_cam_pose and update visualization
+            cur_pose_gs1 = ibvs_tools.update_cam_pose(cur_pose_gs1, V, dt_ibvs)
+
+            # Save the information of the current iteration
+            cond_nbr = LinAlgeb.get_mat_condition_number(L)
+            ibvs_infos = [pxl_error, pose_error, cond_nbr, V, [matches_cur, matches_des], cur_pose_gs1, time.time()]
+            MyUtils.accumulate_array(ibvs_infos_storage, i, ibvs_infos)
+
+            msg = f"🔵{i}-IBVS: 2d_err:{pxl_error:.4f} | des_img({des_vrsn})"; dt = time.time()-_t
+            if (i % 50) == 0:
+                log_to_table(msg, "ibvs", dt); print(msg)
+                cur_mtch_gs_img = ImageHandling.draw_matches(matches_cur, matches_des, cur_gs1_img, des_img)
+                ImageHandling.save_img(cur_mtch_gs_img, i, matches_frames_path)
+                MyUtils.cleanup()
+
+            # Check convergance if 2 successive itrs are below trshhld
+            if pxl_error < ibvs_pxl_error_conv:
+                convergence_count += 1
+            else:
+                convergence_count = 0
+            if convergence_count >= 2:
+                stop_event.set()
+                kf_event.set()
+                break
+
+            #"""
+            # Stop when the best median error has not improved by at least 2% over 1500 iterations
+            n_errors = len(pxl_errors)
+            # we calculate the median error for every last 50 iters
+            if n_errors >= 50 and n_errors % 50 == 0:
+                median_error = float(np.median(pxl_errors[-50:]))
+                print(f"median={median_error:.5f} best={best_median_error} since_progress={n_errors - last_progress_count}")
+
+                # if this median is 2% better than last ier we set it as best median
+                if (best_median_error is None
+                        or median_error < best_median_error * 0.98):
+                    best_median_error = median_error
+                    last_progress_count = n_errors
+
+                # if more 1K iterations executed without no median update we stop
                 elif n_errors - last_progress_count >= 1500:
                     msg = f"🔵{i}- IBVS Stagnation detected"
                     save_case_error(new_case_test_path, "ibvs_loop", msg)
@@ -1572,23 +1997,23 @@ def prepare_test_case(des_img_path, case_test_path):
 
     # Copy and rename files.
     shutil.copy2(
-        des0_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des0.png",
+        #des0_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des0.png",
         desired_imgs_path / "des0.png")
 
     shutil.copy2(
-        mask_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des_masks.npy",
+        #mask_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/des_masks.npy",
         desired_imgs_path / "des_masks.npy")
 
     shutil.copy2(
-        pose_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/init_des_trans.npy",
+        #pose_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/init_des_trans.npy",
         new_case_path / "init_des_trans.npy")
 
     shutil.copy2(
-        gt_des_source,
-        #f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/gt_des.png",
+        #gt_des_source,
+        f"{case_test_path}/level_{diff_lvl}/case_{tst_nbr}_old/desired_imgs/gt_des.png",
         desired_imgs_path / "gt_des.png")    
 
     print(
@@ -1947,6 +2372,7 @@ def draw_I0_des0_reprojections(
 
 
 
+
 def matching_I0_to_des0(
     points_init,
     Td,
@@ -1961,59 +2387,119 @@ def matching_I0_to_des0(
     depth_tolerance_rel=0.002,
 ):
     """
-    Project initial-image 3D points into the desired image.
+    Compute dense I0-des0 correspondences using point footprints
+    and z-buffer visibility.
 
-    points_init must follow the ordering:
-        points_init_full.reshape(-1, 3)[moge_mask_init.reshape(-1)]
+    Inputs
+    ------
+    points_init : (N, 3)
+        Masked MoGe points expressed in the I0 camera frame.
 
-    Returns
+    Td : (4, 4)
+        Desired camera-to-world pose in the I0 coordinate system.
+
+    depth_map : (H, W)
+        Used to obtain the desired image dimensions.
+
+    fx, fy, cx, cy : float
+        Camera intrinsics.
+
+    moge_mask_init : (H0, W0)
+        Mask used to extract points_init from the original point cloud.
+
+    point_size : int
+        Odd footprint size, e.g. 3 for a 3x3 footprint.
+
+    depth_tolerance_abs, depth_tolerance_rel
+        Retained for compatibility. Unused for strict z-buffer ownership.
+
+    Outputs
     -------
-    pixels : list
-        One desired-image coordinate (u, v), or None, per input point.
+    pixels : list of length N
+        Visible projected center of each point, or None.
 
-    point_id_map : ndarray, shape (H_des, W_des)
-        Nearest input point index at each footprint pixel; -1 if uncovered.
+    point_id_map : (H, W)
+        Winning original point ID for every desired pixel.
+        Uncovered pixels contain -1.
 
-    matches_init : ndarray, shape (N, 2)
-        Initial-image coordinates (u, v) of all accepted correspondences.
+    matches_init : (M, 2)
+        Corresponding I0 pixel coordinates.
 
-    matches_des : ndarray, shape (N, 2)
-        Corresponding desired-image coordinates (u, v).
+    matches_des : (M, 2)
+        Unique covered des0 pixel coordinates.
+
+    Each desired pixel has exactly one owner.
+    Each I0 pixel may own several desired pixels.
     """
-    points = np.asarray(points_init, dtype=np.float64).reshape(-1, 3)
+
+    # ________________ Prepare inputs ___________________________
+
+    points = np.asarray(
+        points_init, dtype=np.float64
+    ).reshape(-1, 3)
+
     Td = np.asarray(Td, dtype=np.float64)
-    depth = np.asarray(depth_map)
-    height, width = depth.shape
+
+    height, width = np.asarray(depth_map).shape
 
     mask = np.asarray(moge_mask_init, dtype=bool)
+
     if mask.ndim != 2:
         raise ValueError("moge_mask_init must be a 2D mask.")
 
-    # Recover initial-image pixels in the same order as the input points.
+    if (
+        not isinstance(point_size, (int, np.integer))
+        or point_size < 1
+        or point_size % 2 == 0
+    ):
+        raise ValueError("point_size must be a positive odd integer.")
+
+    radius = point_size // 2
+
+
+    # ________________ Recover I0 pixel coordinates ______________
+
     v_init, u_init = np.nonzero(mask)
-    pixels_init = np.column_stack((u_init, v_init))
+
+    pixels_init = np.column_stack(
+        (u_init, v_init)
+    )
 
     if len(pixels_init) != len(points):
         raise ValueError(
-            "The number of valid mask pixels must match the input point count."
+            "Number of masked I0 pixels must match point count."
         )
 
     pixels = [None] * len(points)
 
-    # Td is camera-to-world: transform cloud points into the desired camera.
-    T_cw = np.linalg.inv(Td)
-    points_des = points @ T_cw[:3, :3].T + T_cw[:3, 3]
 
-    valid = np.isfinite(points_des).all(axis=1) & (points_des[:, 2] > 0)
+    # ________________ Transform points to desired camera _______
+
+    T_cw = np.linalg.inv(Td)
+
+    points_des = (
+        points @ T_cw[:3, :3].T
+        + T_cw[:3, 3]
+    )
+
+    valid = (
+        np.isfinite(points_des).all(axis=1)
+        & (points_des[:, 2] > 0)
+    )
+
     indices = np.flatnonzero(valid)
+
     xyz = points_des[indices]
-    radius = point_size // 2
+
+
+    # ________________ Project points into des0 _________________
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+
         u = fx * xyz[:, 0] / xyz[:, 2] + cx
         v = fy * xyz[:, 1] / xyz[:, 2] + cy
 
-    # Include points just outside the image if their footprints reach inside.
+    # Keep points whose footprints may intersect the image.
     possible = (
         np.isfinite(u)
         & np.isfinite(v)
@@ -2024,12 +2510,26 @@ def matching_I0_to_des0(
     )
 
     indices = indices[possible]
+
     u = np.rint(u[possible]).astype(np.int64)
     v = np.rint(v[possible]).astype(np.int64)
+
     z = points_des[indices, 2]
 
-    depth_buffer = np.full(height * width, np.inf)
-    owner = np.full(height * width, len(points), dtype=np.int64)
+
+    # ________________ Initialize z-buffer ______________________
+
+    depth_buffer = np.full(
+        height * width,
+        np.inf,
+        dtype=np.float64
+    )
+
+    owner = np.full(
+        height * width,
+        len(points),
+        dtype=np.int64
+    )
 
     offsets = [
         (dx, dy)
@@ -2037,51 +2537,101 @@ def matching_I0_to_des0(
         for dx in range(-radius, radius + 1)
     ]
 
-    # Find the nearest depth at every pixel covered by the footprints.
+
+    # ________________ Find nearest depth per pixel _____________
+
     for dx, dy in offsets:
-        px, py = u + dx, v + dy
-        inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+
+        px = u + dx
+        py = v + dy
+
+        inside = (
+            (px >= 0) & (px < width)
+            & (py >= 0) & (py < height)
+        )
+
         ids = py[inside] * width + px[inside]
 
-        np.minimum.at(depth_buffer, ids, z[inside])
+        np.minimum.at(
+            depth_buffer,
+            ids,
+            z[inside]
+        )
 
-    # Record the winning point index; equal-depth ties use the smaller index.
+
+    # ________________ Find winning point per pixel _____________
+
     for dx, dy in offsets:
-        px, py = u + dx, v + dy
-        inside = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+
+        px = u + dx
+        py = v + dy
+
+        inside = (
+            (px >= 0) & (px < width)
+            & (py >= 0) & (py < height)
+        )
+
         ids = py[inside] * width + px[inside]
 
-        nearest = z[inside] == depth_buffer[ids]
-        np.minimum.at(owner, ids[nearest], indices[inside][nearest])
+        nearest = (
+            z[inside] == depth_buffer[ids]
+        )
 
-    # A matching correspondence is valid only at its own visible center.
-    inside = (u >= 0) & (u < width) & (v >= 0) & (v < height)
-    center_indices = indices[inside]
-    center_u, center_v = u[inside], v[inside]
+        # Equal-depth ties are resolved using the smaller point ID.
+        np.minimum.at(
+            owner,
+            ids[nearest],
+            indices[inside][nearest]
+        )
 
-    center_depth = points_des[center_indices, 2]
-    nearest_depth = depth_buffer[center_v * width + center_u]
 
-    tolerance = depth_tolerance_abs + depth_tolerance_rel * nearest_depth
-    visible = (center_depth - nearest_depth) <= tolerance
-
-    # Build all accepted initial/desired pixel pairs in matching order.
-    visible_indices = center_indices[visible]
-
-    matches_init = pixels_init[visible_indices].astype(np.int64, copy=False)
-    matches_des = np.column_stack(
-        (center_u[visible], center_v[visible])
-    ).astype(np.int64, copy=False)
-
-    for index, (px, py) in zip(visible_indices, matches_des):
-        pixels[int(index)] = (int(px), int(py))
+    # ________________ Construct point ID map ___________________
 
     owner[owner == len(points)] = -1
+
     point_id_map = owner.reshape(height, width)
 
+
+    # ________________ Get dense des0-I0 matches ________________
+
+    v_des, u_des = np.nonzero(point_id_map >= 0)
+
+    visible_point_ids = point_id_map[v_des, u_des]
+
+    matches_init = pixels_init[visible_point_ids].astype(
+        np.int64, copy=False
+    )
+
+    matches_des = np.column_stack(
+        (u_des, v_des)
+    ).astype(np.int64, copy=False)
+
+
+    # ________________ Get visible projected centers ____________
+
+    inside = (
+        (u >= 0) & (u < width)
+        & (v >= 0) & (v < height)
+    )
+
+    center_indices = indices[inside]
+
+    center_u = u[inside]
+    center_v = v[inside]
+
+    visible = (
+        point_id_map[center_v, center_u] == center_indices
+    )
+
+    for index, px, py in zip(
+        center_indices[visible],
+        center_u[visible],
+        center_v[visible],
+    ):
+        pixels[int(index)] = (int(px), int(py))
+
+
     return pixels, point_id_map, matches_init, matches_des
-
-
 
 
 
@@ -2103,13 +2653,198 @@ def render_des0_from_pixels(point_id_map, colors, height, width):
 
 
 
+def save_des0_kfs_matches(
+    test_path,
+    output_dir,
+    des0_kfs_matches,
+    max_draw_matches=100,
+):
+    """
+    Draw and save tracked matches between des0 and each keyframe.
+
+    Inputs:
+        test_path         : Folder containing des0.png and keyframes.
+        output_dir        : Folder where visualizations are saved.
+        des0_kfs_matches  : tracking_result["matches"].
+        max_draw_matches  : Maximum matches to draw per image.
+                            Set to None to draw all matches.
+    """
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    des_0 = ImageHandling.load_np_img(
+        f"{test_path}/des0.png"
+    )
+
+    rng = np.random.default_rng(0)
+
+    for kf_name, kf_matches in des0_kfs_matches.items():
+
+        matches_des = kf_matches["matches_des"]
+        matches_kf = kf_matches["matches_kf"]
+
+        n_matches = len(matches_des)
+
+        if n_matches == 0:
+            print(f"No matches found for {kf_name}")
+            continue
+
+        # Randomly sample matches for visualization.
+        indices = np.arange(n_matches)
+
+        if max_draw_matches is not None and n_matches > max_draw_matches:
+
+            indices = rng.choice(
+                n_matches,
+                size=max_draw_matches,
+                replace=False
+            )
+
+        # Load keyframe.
+        kf_img = ImageHandling.load_np_img(
+            f"{test_path}/{kf_name}"
+        )
+
+        # Draw matches.
+        matches_img = ImageHandling.draw_matches(
+            matches_des[indices],
+            matches_kf[indices],
+            des_0,
+            kf_img
+        )
+
+        # Save visualization.
+        kf_stem = os.path.splitext(kf_name)[0]
+
+        ImageHandling.save_img(
+            matches_img,
+            f"des0_to_{kf_stem}",
+            output_dir
+        )
+
+        print(
+            f"des0 -> {kf_name}: "
+            f"{len(indices)}/{n_matches} matches drawn"
+        )
+
+
+
+
+
+def save_surviving_matches(
+    test_path,
+    output_dir,
+    tracking_result,
+    min_observations=3,
+    max_draw_matches=100,
+):
+    """
+    Draw and save des0-KF matches that survive across multiple images.
+
+    min_observations includes I0 but excludes des0.
+
+        2 -> I0 + at least 1 KF
+        3 -> I0 + at least 2 KFs
+        4 -> I0 + at least 3 KFs
+
+    Observations do not need to be consecutive.
+    """
+
+    save_dir = os.path.join(
+        output_dir,
+        f"surviving_matches_min{min_observations}"
+    )
+
+    os.makedirs(save_dir, exist_ok=True)
+
+    des_0 = ImageHandling.load_np_img(
+        f"{test_path}/des0.png"
+    )
+
+    table = tracking_result["table"]
+    matches = tracking_result["matches"]
+
+
+    # ________________ Count observations per track ______________
+
+    # Column 0 = des0
+    # Column 1 = I0
+    # Column 2 onwards = keyframes
+
+    valid = np.isfinite(table[:, 1:, :]).all(axis=2)
+
+    n_observations = valid.sum(axis=1)
+
+    surviving = n_observations >= min_observations
+
+    print(f"Total unique source points: {len(table)}")
+    print(f"Surviving tracks: {surviving.sum()}")
+
+
+    # ________________ Draw surviving matches ____________________
+
+    rng = np.random.default_rng(0)
+
+    for kf_name, kf_matches in matches.items():
+
+        track_ids = kf_matches["track_ids"]
+
+        # Keep only features surviving in enough images.
+        keep = surviving[track_ids]
+
+        matches_des = kf_matches["matches_des"][keep]
+        matches_kf = kf_matches["matches_kf"][keep]
+
+        n_matches = len(matches_des)
+
+        print(
+            f"{kf_name}: {n_matches}/{len(track_ids)} "
+            f"surviving matches"
+        )
+
+        if n_matches == 0:
+            continue
+
+        # Random sampling for visualization only.
+        indices = np.arange(n_matches)
+
+        if max_draw_matches is not None and n_matches > max_draw_matches:
+
+            indices = rng.choice(
+                n_matches,
+                size=max_draw_matches,
+                replace=False
+            )
+
+        kf_img = ImageHandling.load_np_img(
+            f"{test_path}/{kf_name}"
+        )
+
+        matches_img = ImageHandling.draw_matches(
+            matches_des[indices],
+            matches_kf[indices],
+            des_0,
+            kf_img
+        )
+
+        kf_stem = os.path.splitext(kf_name)[0]
+
+        ImageHandling.save_img(
+            matches_img,
+            f"des0_to_{kf_stem}",
+            save_dir
+        )
+
+
+
 
 #______________________________________________________________________________________________________________________________________________________________________________________________________________
 #______________________________________________________________________________________________________________________________________________________________________________________________________________
 
 
 def main() :
-    
+
+
     # Load Main compos and elements _______________________________________________________________________________________  
 
     # Loading moge, gs1, gs1_intrins, making the mesh_handling, 
@@ -2127,15 +2862,17 @@ def main() :
     cy_moge = K_gs1[1, 2]   
     #"""
 
-    #"""livingroom
+    """livingroom
+    # lvl 1-4
     fx_moge = 1586.4139278970772
     fy_moge = 1588.1052572089864
     cx_moge = 778.5
     cy_moge = 519.0
     gs_scaling_factor = 1.0 / 2.12
-    #"""
+    """
 
     """thehouse
+    # lvl 4
     fx_moge = 913.4813339710236
     fy_moge = 913.4813733100891
     cx_moge = 666.0
@@ -2143,7 +2880,8 @@ def main() :
     gs_scaling_factor = 1.0 / 1.0
     """
     
-    """ __gs1 ones
+    """
+    # lvl 1-3
     fx_moge = 1035.44232036451
     fy_moge = 1035.4423742294312
     cx_moge = 666.0
@@ -2153,6 +2891,7 @@ def main() :
 
 
     """ playroom
+    # lvl 4
     fx_moge = 727.6869659423828
     fy_moge = 727.6869812011719
     cx_moge = 632.0 
@@ -2160,13 +2899,14 @@ def main() :
     gs_scaling_factor = 1.0 / 2.65
     """
     
-    """
+    #"""
+    # lvl 1-3
     fx_moge = 1040.0290120583456
     fy_moge = 1040.2378644416935
     cx_moge = 632.0 
     cy_moge = 416.0
     gs_scaling_factor = 1.0 / 2.65
-    """
+    #"""
 
     """
     moge_intrins  = np.array([
@@ -2200,7 +2940,7 @@ def main() :
     #"""
     masked_moge_points_cam_init, masked_moge_colors_init, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, _ , normals_init = GaussiansHandling.get_moge_points(
         init_img, model_reso_lvl=moge_model_reso_lvl, depth_edge_threshold=moge_depth_edge_threshold, moge_model=moge_model3, use_fp16_bool=False, fov_x=fov_x_deg) 
-    #init_moge_points_o3d =  MeshHandling.turn_points_to_o3d(masked_moge_points_cam_init, masked_moge_colors_init)
+    init_moge_points_o3d =  MeshHandling.turn_points_to_o3d(masked_moge_points_cam_init, masked_moge_colors_init)
 
     del moge_model3
     gc.collect()
@@ -2232,6 +2972,7 @@ def main() :
     
     mesh_handling = MeshHandling(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge,)
     ibvs_tools = IbvsTools(CAM_W, CAM_H, fx=fx_moge, fy=fy_moge, cx=cx_moge, cy=cy_moge,)
+
 
 
     # Saving init infos_______________________
@@ -2385,7 +3126,7 @@ def main() :
  
     # Prepare the case test folders for the clean desired imgs _________________________________________________________________________________
     
-    des_imgs_paths = get_lvl_des_paths(case_test_path, levels=[4], tst_nbrs=[6, 18, 21, 32, 38])
+    des_imgs_paths = get_lvl_des_paths(case_test_path, levels=[2, 3], tst_nbrs=[1, 2])
     
     for des_img_path in des_imgs_paths : 
 
@@ -2414,8 +3155,7 @@ def main() :
 
             # Load the des pose
             moge_des_trans = MyUtils.load_frst_dict_np_elmnt(init_des_trans_npy_path)
-            #des_estim_img, depth = mesh_handling.render_mesh_pic([moge_points_o3d], moge_des_trans)
-                
+            #des_estim_img, depth = mesh_handling.render_mesh_pic([moge_points_o3d], moge_des_trans)    
 
             #______________________________________________________________
 
@@ -2426,6 +3166,7 @@ def main() :
             # Get init pose in gs1 for ibvs start, and des poses in gs1 for GT
             gs1_recon_align = PosesHandling.get_recons(gs1_sfm_aligned_path)
             gt_des_pose_gs1 = PosesHandling.get_img_sfm_pose(gs1_recon_align, f"level_{diff_lvl}_{case_nbr}_des0.png")
+            gt_des_pose_gs1 = GaussiansHandling.scale_pose(gt_des_pose_gs1, gs_scaling_factor)
             #gt_des_img = ImageHandling.load_np_img(f"{des_imgs_path}/gt_des.png")
 
             # Load clouds1 infos
@@ -2449,18 +3190,16 @@ def main() :
             des_img_event = ctx.Event()
             stop_event = ctx.Event()
 
-
             # Starting the ibvs and gs loops after getting all the infos we need
             p1 = ctx.Process(target=dyna_ibvs_loop, args=(shared, stop_event, kf_queue, des_img_queue, kf_event, gaussians1, init_img_pose_gs1, gt_des_pose_gs1, init_img, des_img, fx_moge, fy_moge, new_case_test_path))
             #p2 = ctx.Process(target=local_cloud_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, masked_moge_points_cam_init, all_moge_colors_init, masked_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
-            p2 = ctx.Process(target=local_mesh_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
-            #p2 = ctx.Process(target=local_gs_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, normals_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
+            #p2 = ctx.Process(target=local_mesh_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
+            p2 = ctx.Process(target=local_gs_loop, args=(shared, stop_event, kf_queue, des_img_queue, des_img_event, all_moge_points_cam_init, all_moge_colors_init, moge_mask_init, normals_init, moge_des_trans, moge_intrins, init_img, new_case_test_path))
 
             p1.start()
             p2.start()
             p1.join()
             p2.join()
-
 
             # Check whether they finished successfully.
             if p1.exitcode != 0 or p2.exitcode != 0:
@@ -2472,8 +3211,6 @@ def main() :
                 print(f"Failed level {diff_lvl}, case {case_nbr}: " f"IBVS={p1.exitcode}, GS={p2.exitcode}")
             
             print(f"Completed level {diff_lvl}, " f"case {case_nbr} successfully")
-
-
 
         except KeyboardInterrupt:
             print("\nExecution interrupted by the user.")
@@ -2487,7 +3224,6 @@ def main() :
                 p2.terminate()
                 p2.join()
             raise
-
 
         except Exception:
             error_traceback = traceback.format_exc()
@@ -2503,7 +3239,6 @@ def main() :
             #continue
             if "manager" in locals():
                 manager.shutdown()
-
 
     return
 
@@ -2544,6 +3279,50 @@ if __name__ == "__main__":
 
 
 
+   # __________________ The old intrinsics 
+
+
+    """livingroom
+    fx_moge = 1586.4139278970772
+    fy_moge = 1588.1052572089864
+    cx_moge = 778.5
+    cy_moge = 519.0
+    gs_scaling_factor = 1.0 / 2.12
+    """
+
+    """thehouse
+    fx_moge = 913.4813339710236
+    fy_moge = 913.4813733100891
+    cx_moge = 666.0
+    cy_moge = 438.0
+    gs_scaling_factor = 1.0 / 1.0
+    """
+    
+    """ __gs1 ones
+    fx_moge = 1035.44232036451
+    fy_moge = 1035.4423742294312
+    cx_moge = 666.0
+    cy_moge = 438.0
+    gs_scaling_factor = 1.0 / 1.0
+    """
+
+
+    """ playroom
+    fx_moge = 727.6869659423828
+    fy_moge = 727.6869812011719
+    cx_moge = 632.0 
+    cy_moge = 416.0
+    gs_scaling_factor = 1.0 / 2.65
+    """
+    
+    """
+    fx_moge = 1040.0290120583456
+    fy_moge = 1040.2378644416935
+    cx_moge = 632.0 
+    cy_moge = 416.0
+    gs_scaling_factor = 1.0 / 2.65
+    """
+
 
 
 
@@ -2556,9 +3335,8 @@ if __name__ == "__main__":
 
     # ________________ matching des0 with all kfs ______________________________
 
+    
     """
-
-
     # des0 dense matching test ____________________
     test_path = (
         "/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/"
@@ -2568,11 +3346,24 @@ if __name__ == "__main__":
     output_dir = os.path.join(test_path, "tracked_matches")
     os.makedirs(output_dir, exist_ok=True)
 
+    
     des_0 = ImageHandling.load_np_img(f"{test_path}/des0.png")
     init_img = ImageHandling.load_np_img(f"{test_path}/init_img.png")
 
     kf_names = [
-        "keyframe2.png",
+        "keyframe1.png",
+        "keyframe6.png",
+        "keyframe7.png",
+        "keyframe11.png",
+        "keyframe13.png",
+        "keyframe14.png",
+        "keyframe16.png",
+        "keyframe17.png", 
+        "keyframe18.png",
+        "keyframe19.png",
+        "keyframe20.png",
+        "keyframe21.png",
+        "keyframe4.png",
         "keyframe5.png",
         "keyframe8.png",
         "keyframe15.png"]
@@ -2602,6 +3393,48 @@ if __name__ == "__main__":
             moge_mask_init=moge_mask_init,
             point_size=3))
 
+    # ________________ Check dense correspondences _________________
+
+    n_matches = len(matches_des_dense)
+
+    n_unique_des = len(
+        np.unique(matches_des_dense, axis=0)
+    )
+
+    n_unique_init = len(
+        np.unique(matches_init_dense, axis=0)
+    )
+
+    n_covered = np.count_nonzero(point_id_map >= 0)
+
+    n_total = point_id_map.size
+
+    print("\\n========== Dense matching statistics ==========")
+
+    print(f"Total correspondences  : {n_matches}")
+    print(f"Unique des0 pixels     : {n_unique_des}")
+    print(f"Unique I0 pixels       : {n_unique_init}")
+
+    print(f"Duplicated des0 pixels : {n_matches - n_unique_des}")
+    print(f"Repeated I0 pixels     : {n_matches - n_unique_init}")
+
+    print(f"Covered des0 pixels    : {n_covered}")
+    print(f"Total des0 pixels      : {n_total}")
+
+    print(f"Coverage               : {100*n_covered/n_total:.2f}%")
+
+    if n_unique_init > 0:
+        print(
+            f"Pixels per owner       : "
+            f"{n_matches/n_unique_init:.2f}"
+        )
+
+    assert n_matches == n_unique_des
+    assert n_matches == n_covered
+    assert n_unique_init <= n_unique_des
+
+    print("===============================================\\n")
+
     np.savez_compressed(
         os.path.join(output_dir, "dense_des0_to_I0.npz"),
         matches_des=matches_des_dense,
@@ -2610,106 +3443,74 @@ if __name__ == "__main__":
     print(f"Dense des0-I0 correspondences: {len(matches_des_dense)}")
 
 
-    # Compute pairwise matches and complete tracks through intermediate images.
-    max_draw_matches = 100
 
-    tracking_result = track_des0_matches(
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    max_draw_matches = 100
+    show_final = True
+    save_pairwise = True
+
+    tracking_result = tracker.track_des0_matches(
         test_path=test_path,
         matches_des_init=matches_des_dense,
         matches_init_des=matches_init_dense,
         ibvs_tools=ibvs_tools,
         ImageHandling=ImageHandling,
         kf_names=kf_names,
-
-        patch_size=10,
         max_matches=9999,
-        beam_width=16,
+        anchor=0.49,
+        radius=1.5,
+        agreement=1.5,
+        collision=0.5,
+        margin=0.15,
+        gap=0.2,
+        hop=0.35,
+    )
 
-        keep_one_per_patch=True,
-        require_all_kfs=False,
-        min_kfs=1,
-
-        max_draw_matches=max_draw_matches,
-        show=False,  # Save arrays before opening interactive plots.
-        save_pairwise=True,
-        print_coordinates=False,
-        output_dir=output_dir)
-
-
-    # Save ALL final des0-KF matches.
+    names = tracking_result["names"]
     des0_kfs_matches = tracking_result["matches"]
+    fields = ("names", "table", "parent", "cost", "support",
+            "owner_of_seed", "representative")
+    np.savez_compressed(out / "des0_tracks.npz",
+                        **{key: tracking_result[key] for key in fields})
 
-    for kf_name in kf_names:
-        kf_stem = os.path.splitext(kf_name)[0]
-        kf_matches = des0_kfs_matches[kf_name]
-
-        matches_path = os.path.join(
-            output_dir,
-            f"des0_to_{kf_stem}.npz",
-        )
-
+    # Save all accepted tracks before drawing anything.
+    for frame_id, kf_name in enumerate(kf_names, start=2):
+        m = des0_kfs_matches[kf_name]
+        ids = m["track_ids"]
+        m["paths"] = [tracker.route(tracking_result, int(k), frame_id) for k in ids]
+        paths = np.asarray([" -> ".join(p) for p in m["paths"]], dtype=np.str_)
+        path = out / f"des0_to_{Path(kf_name).stem}.npz"
         np.savez_compressed(
-            matches_path,
-            matches_des=kf_matches["matches_des"],
-            matches_kf=kf_matches["matches_kf"],
-            track_ids=kf_matches["track_ids"],
-            seed_indices=kf_matches["seed_indices"],
-            paths=np.asarray(
-                [" -> ".join(path) for path in kf_matches["paths"]],
-                dtype=np.str_,
-            ),
+            path,
+            matches_des=m["matches_des"],
+            matches_kf=m["matches_kf"],
+            track_ids=ids,
+            seed_indices=m["seed_indices"],
+            paths=paths,
+            cost=tracking_result["cost"][ids, frame_id],
+            support=tracking_result["support"][ids, frame_id],
         )
-
-        print(
-            f"Saved {len(kf_matches['matches_des'])} matches: "
-            f"{matches_path}"
-        )
+        print(f"Saved {len(ids)} matches to {path}")
 
 
-    # Display the final matches. Sampling affects only visualization.
-    for kf_name in kf_names:
-        kf_matches = des0_kfs_matches[kf_name]
-        matches_des = kf_matches["matches_des"]
-        matches_kf = kf_matches["matches_kf"]
+    # ________________ Draw and save des0-KFs matches ________________
 
-        if len(matches_des) == 0:
-            print(f"No final matches to display for {kf_name}")
-            continue
+    save_des0_kfs_matches(
+        test_path=test_path,
+        output_dir=output_dir,
+        des0_kfs_matches=tracking_result["matches"],
+        max_draw_matches=1000)
 
-        draw_indices = np.arange(len(matches_des))
-
-        if len(draw_indices) > max_draw_matches:
-            draw_indices = np.sort(
-                np.random.default_rng(0).choice(
-                    draw_indices,
-                    size=max_draw_matches,
-                    replace=False,
-                )
-            )
-
-        kf_img = ImageHandling.load_np_img(
-            f"{test_path}/{kf_name}"
-        )
-
-        matches_img = ImageHandling.draw_matches(
-            matches_des[draw_indices],
-            matches_kf[draw_indices],
-            des_0,
-            kf_img,
-        )
-
-        print(
-            f"Displaying des0 -> {kf_name}: "
-            f"{len(draw_indices)}/{len(matches_des)} matches")
-        ImageHandling.plot_img(matches_img)
+    save_surviving_matches(
+        test_path=test_path,
+        output_dir=output_dir,
+        tracking_result=tracking_result,
+        min_observations=6,
+        max_draw_matches=100)
 
     return
     """
-
-
-
-
-
 
 
 

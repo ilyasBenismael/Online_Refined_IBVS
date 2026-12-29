@@ -15,6 +15,10 @@ from datetime import datetime
 from matplotlib.patches import Rectangle
 from pathlib import Path
 import open3d as o3d
+from collections import deque
+import traceback
+import csv
+import tempfile
 
 
 
@@ -1075,15 +1079,626 @@ def save_representation_comparison_plots(
     print(f"Representation comparison plots saved to: {comparison_dir}")
 
 
+# Velocity-only comparisons. Representation order matches the original figure.
+_VELOCITY_REPS = (
+    ("No refinement", "init", "#707070", "o"),
+    ("Mesh", "mesh", "#3866b0", "s"),
+    ("Cloud", "cloud", "#008372", "^"),
+    ("3DGS", "gs", "#e00038", "D"),
+)
+_VELOCITY_LABELS = (r"$v_x$", r"$v_y$", r"$v_z$",
+                    r"$\omega_x$", r"$\omega_y$", r"$\omega_z$")
+_VELOCITY_VIEWS = {
+    1: ("Velocity by component", "All four runs overlaid. Each marker shows the last recorded velocity."),
+    2: ("Individual velocity traces", "Compare the same component across each row."),
+    3: ("Three directions per run", "Read across each row to compare linear and angular motion."),
+    4: ("Comparison with 3DGS", "Each column compares one representation with the same 3DGS reference."),
+    5: ("Velocity trends", "Centered 51-sample median with shorter windows at the ends. Markers show the final medians."),
+    6: ("Velocity spread", "Each bar spans P10 to P90 for 50 consecutive iterations. The last bar includes any remaining samples."),
+    7: ("Direction changes", "Color shows the sign of the velocity. The horizontal baseline marks zero."),
+    8: ("Linear and angular motion by axis", "Each panel pairs the two components along one axis. Compare their timing and sign."),
+    9: ("Velocity density", "Darker cells contain more samples in a 50-iteration interval. Markers show the final velocities."),
+    10: ("Peak velocities", "Raw velocities on a linear scale. The table gives each signed peak of largest magnitude and its iteration."),
+}
 
 
+def _load_velocity_runs(parent, lvl, case_nbr):
+    """Read all recorded velocities, independently of 2D errors or stopping rules."""
+    runs = []
+    for _, suffix, _, _ in _VELOCITY_REPS:
+        folder = parent / f"level_{lvl}" / f"case_{case_nbr}_{suffix}"
+        path = folder / IBVS_INFOS_FILENAME
+        if suffix == "init" and (folder / DES0_IBVS_INFOS_FILENAME).is_file():
+            path = folder / DES0_IBVS_INFOS_FILENAME
+        infos = np.load(path, allow_pickle=True).item()
+        if not infos:
+            raise ValueError(f"No iterations in {path}")
+
+        keys = sorted(infos, key=int)
+        velocities = []
+        for key in keys:
+            entry = infos[key]
+            # The legacy init format omits the pose error, shifting V one slot left.
+            idx = DES0_V_IDX if suffix == "init" and len(entry) == 5 else V_IDX
+            velocity = np.asarray(entry[idx], dtype=float).reshape(-1)
+            if velocity.size != 6 or not np.isfinite(velocity).all():
+                raise ValueError(f"Invalid 6D velocity at iteration {key} in {path}")
+            velocities.append(velocity)
+        runs.append((np.asarray(keys, dtype=int), np.stack(velocities)))
+    return runs
 
 
-    
+def _velocity_limits(runs):
+    """One padded iteration range and one symmetric velocity range for the case."""
+    from matplotlib.ticker import MaxNLocator
+
+    first = min(0, min(x[0] for x, _ in runs))
+    last = max(x[-1] for x, _ in runs)
+    xticks = MaxNLocator(nbins=5, integer=True).tick_values(first, last + max(1, .03 * (last - first)))
+    peak = max(np.abs(v).max() for _, v in runs) or 1.0
+    step = 10.0 ** (np.floor(np.log10(peak)) - 1)
+    bound = np.ceil(1.03 * peak / step) * step
+    return xticks, bound
+
+
+def _velocity_median(values, width=51):
+    """Centered rolling median, without extending the run beyond its endpoints."""
+    padded = np.pad(values, width // 2, constant_values=np.nan)
+    return np.nanmedian(np.lib.stride_tricks.sliding_window_view(padded, width), axis=1)
+
+
+def _velocity_intervals(ax, x, y, color):
+    """Draw one P10–P90 bar per 50-sample block and connect the medians."""
+    centers, widths, ranges = [], [], []
+    for start in range(0, len(x), 50):
+        block = slice(start, start + 50)
+        centers.append(x[block].mean())
+        # Leave a visible gap between bars, including a shorter final block.
+        widths.append(.55 * len(x[block]))
+        ranges.append(np.percentile(y[block], [10, 50, 90]))
+
+    p10, median, p90 = np.asarray(ranges).T
+    ax.bar(centers, p90 - p10, bottom=p10, width=widths, color=color, alpha=.78, lw=0)
+    ax.plot(centers, median, color="#15293d", lw=1.35)
+
+
+def _velocity_density(ax, x, y, bound, width):
+    # Equal-height cells in the same asinh coordinates as the other panels.
+    edges = np.r_[np.arange(x[0] - .5, x[-1] + .5, 50), x[-1] + .5]
+    extent = np.arcsinh(bound / width)
+    levels = width * np.sinh(np.linspace(-extent, extent, 46))
+    counts, _, _ = np.histogram2d(x, y, bins=(edges, levels))
+    ax.pcolormesh(edges, levels, np.ma.masked_equal(counts.T, 0),
+                  cmap="Blues", norm="log", vmin=.35, vmax=50)
+
+
+def _draw_velocity_figure(fig, runs, version, tag):
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import StrMethodFormatter
+
+    title, description = _VELOCITY_VIEWS[version]
+    xticks, bound = _velocity_limits(runs)
+    # asinh is linear near zero and compresses large excursions without losing sign.
+    decade = 10.0 ** np.floor(np.log10(bound))
+    width = decade / 1000
+    ticks = decade * np.array([-1, -.1, -.01, 0, .01, .1, 1])
+    if version == 10:
+        ticks = np.linspace(-bound, bound, 5)
+
+    rows, cols = {1: (2, 3), 3: (4, 2), 4: (6, 3), 5: (3, 2),
+                  8: (3, 4), 10: (6, 1)}.get(version, (6, 4))
+    ink, muted = "#182b42", "#506278"
+    height = {2: 8.4, 3: 9.5, 4: 11.2, 6: 13.2}[rows]
+    fig.set_size_inches(18, height)
+    axes = fig.subplots(rows, cols, squeeze=False, sharex=True, sharey=True)
+    left = .126 if version == 3 else .067
+    fig.subplots_adjust(left=left, right=.59 if version == 10 else .982,
+                        top=1 - 1.83 / height, bottom=.67 / height,
+                        wspace=.08, hspace=.23 if version in (1, 5) else .18)
+    fig.text(.026, 1 - .38 / height, title, fontsize=20, weight="bold", color=ink)
+    fig.text(.982, 1 - .36 / height, f"{tag}    /    V{version:02d}",
+             ha="right", color=muted, fontsize=12, weight="bold")
+    fig.text(.026, 1 - .71 / height, description, color=muted, fontsize=11)
+    scale = "linear" if version == 10 else "asinh"
+    fig.text(.982, 1 - .71 / height, f"Velocity   ±{bound:g}   ·   {scale} scale",
+             ha="right", fontsize=11, color=muted)
+    fig.text((left + fig.subplotpars.right) / 2, .14 / height, "IBVS iteration",
+             ha="center", fontsize=12, color=ink)
+
+    shared = axes[0, 0]
+    if version != 10:
+        shared.set_yscale("asinh", linear_width=width)
+    shared.set_xticks(xticks)
+    shared.set_yticks(ticks)
+    shared.set_xlim(xticks[0], xticks[-1])
+    shared.set_ylim(-bound, bound)
+    shared.yaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
+    shared.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+    shared.minorticks_off()
+    for ax in axes.flat:
+        ax.set_axisbelow(True)
+        ax.grid(color="#dce4ed", lw=.65)
+        ax.axhline(0, color="#8999ab", lw=.85, zorder=1)
+        ax.tick_params(length=0, pad=5, labelsize=9, colors=muted)
+        ax.spines[:].set_visible(False)
+
+    def heading(ax, label, color=ink):
+        ax.set_title(label, color=color, fontsize=12, fontweight="bold", pad=9)
+
+    def row_label(row, label, color=ink):
+        axes[row, 0].set_ylabel(label, rotation=0, ha="right", va="center",
+                                labelpad=11, fontsize=13, color=color, weight="bold")
+
+    def finish(ax, x, y, color, marker):
+        ax.plot(x[-1], y[-1], marker=marker, color=color, markersize=5.8,
+                markeredgecolor="white", markeredgewidth=.8, zorder=5)
+
+    def trace(ax, x, y, color, marker, lw=.72, alpha=.85):
+        ax.plot(x, y, color=color, lw=lw, alpha=alpha)
+        finish(ax, x, y, color, marker)
+
+    def shade_end(ax, x):
+        ax.axvspan(x[-1], xticks[-1], color="#f1f4f8", zorder=-1)
+        ax.axvline(x[-1], color="#adbac9", lw=.85, ls="--")
+
+    directions = (("X", "#165fbb", "o"), ("Y", "#c45122", "s"), ("Z", "#008372", "^"))
+    kinds = (("Linear", "#165fbb", "o"), ("Angular", "#c45122", "D"))
+    signs = (("Positive", "#007c80", "o"), ("Negative", "#c45122", "o"))
+    labels = [(f"{name}  ·  {x[-1]:,}", color, marker)
+              for (name, _, color, marker), (x, _) in zip(_VELOCITY_REPS, runs)]
+    legend_title = None
+    if version == 2:
+        handles = [Line2D([], [], color=ink, lw=1, label="Raw velocity"),
+                   Line2D([], [], color=ink, marker="o", ls="", label="Final sample"),
+                   Rectangle((0, 0), 1, 1, facecolor="#f1f4f8", edgecolor="#adbac9",
+                             label="Run complete")]
+    elif version == 6:
+        handles = [Line2D([], [], color="#15293d", lw=1.35, label="Median (P50)"),
+                   Line2D([], [], color=muted, marker="|", markersize=12, markeredgewidth=5,
+                          ls="", label="P10–P90 (central 80%)")]
+    elif version == 9:
+        counts = (1, 5, 10, 25, 50)
+        handles = [Rectangle((0, 0), 1, 1, color=plt.cm.Blues(np.log(n / .35) / np.log(50 / .35)),
+                             label=f"{n} samples" if n > 1 else "1 sample") for n in counts]
+    else:
+        legend = {3: directions, 7: signs, 8: kinds}.get(version, labels)
+        if legend is labels:
+            legend_title = "Last iteration"
+        handles = [Line2D([], [], color=c, lw=2, marker=m, label=label)
+                   for label, c, m in legend]
+    fig.legend(handles=handles, loc="center", bbox_to_anchor=(.5, 1 - 1.04 / height),
+               ncol=len(handles), frameon=False, fontsize=11, labelcolor=ink,
+               columnspacing=3, title=legend_title, title_fontsize=9)
+
+    if version in (1, 5):
+        for j, label in enumerate(_VELOCITY_LABELS):
+            ax = axes.flat[j] if version == 1 else axes[j % 3, j // 3]
+            heading(ax, ("Linear   " if j < 3 else "Angular   ") + label)
+            for (x, v), (_, color, marker) in zip(runs, labels):
+                if version == 1:
+                    trace(ax, x, v[:, j], color, marker, lw=.63, alpha=.74)
+                else:
+                    trace(ax, x, _velocity_median(v[:, j]), color, marker, lw=1.5, alpha=.95)
+
+    elif version == 3:
+        for col, (kind, _, _) in enumerate(kinds):
+            heading(axes[0, col], kind + " velocity")
+            for row, ((x, v), (name, _, _, _)) in enumerate(zip(runs, _VELOCITY_REPS)):
+                ax = axes[row, col]
+                if col == 0:
+                    row_label(row, f"{name}\nEnd {x[-1]:,}")
+                shade_end(ax, x)
+                for k, (_, c, marker) in enumerate(directions):
+                    trace(ax, x, v[:, 3 * col + k], c, marker, alpha=.74)
+
+    elif version == 4:
+        ref_x, ref_v = runs[-1]
+        _, ref_color, ref_marker = labels[-1]
+        for col, ((x, v), (name, _, color, marker)) in enumerate(zip(runs[:-1], _VELOCITY_REPS)):
+            heading(axes[0, col], f"{name}   vs   3DGS")
+            for j, label in enumerate(_VELOCITY_LABELS):
+                ax = axes[j, col]
+                if col == 0:
+                    row_label(j, label)
+                trace(ax, x, v[:, j], color, marker)
+                trace(ax, ref_x, ref_v[:, j], ref_color, ref_marker)
+
+    elif version == 10:
+        heading(axes[0, 0], "Recorded velocity")
+        for i, ((x, v), (name, _, color, marker)) in enumerate(zip(runs, _VELOCITY_REPS)):
+            column = .647 + .094 * i
+            fig.text(column, axes[0, 0].get_position().y1 + .012, name,
+                     fontsize=11, color=color, weight="bold", ha="center")
+            for j, label in enumerate(_VELOCITY_LABELS):
+                ax = axes[j, 0]
+                if i == 0:
+                    row_label(j, label)
+                trace(ax, x, v[:, j], color, marker)
+                peak = np.argmax(np.abs(v[:, j]))
+                center = ax.get_position().y0 + ax.get_position().height / 2
+                fig.text(column, center + .009, f"{v[peak, j]:+.4g}",
+                         color=color, weight="bold", fontsize=12, ha="center")
+                fig.text(column, center - .012, f"iter {x[peak]:,}",
+                         color=muted, fontsize=10, ha="center")
+
+    else:
+        # One representation per column. Each column ends at its own last sample.
+        for col, ((x, v), (name, _, color, marker)) in enumerate(zip(runs, _VELOCITY_REPS)):
+            heading(axes[0, col], f"{name}   ·   End {x[-1]:,}", color if version in (2, 6) else ink)
+            for j, ax in enumerate(axes[:, col]):
+                if col == 0:
+                    row_label(j, directions[j][0] if version == 8 else _VELOCITY_LABELS[j])
+                shade_end(ax, x)
+                y = v[:, j]
+                if version == 2:
+                    trace(ax, x, y, color, marker)
+                elif version == 6:
+                    _velocity_intervals(ax, x, y, color)
+                elif version == 7:
+                    for mask, (_, c, _) in zip((y >= 0, y < 0), signs):
+                        ax.fill_between(x, 0, y, where=mask, interpolate=True,
+                                        color=c, alpha=.85, lw=.3)
+                    finish(ax, x, y, signs[int(y[-1] < 0)][1], marker)
+                elif version == 8:
+                    for k, (_, c, m) in enumerate(kinds):
+                        trace(ax, x, v[:, j + 3 * k], c, m)
+                elif version == 9:
+                    _velocity_density(ax, x, y, bound, width)
+                    finish(ax, x, y, ink, marker)
+
+
+def _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir, versions):
+    parent = Path(base_dir) / scene_name / f"{scene_name}_case{parent_nbr}"
+    runs = _load_velocity_runs(parent, lvl, case_nbr)
+    folder = Path(output_dir) if output_dir is not None else parent / "velocity_comparison_variants"
+    folder.mkdir(parents=True, exist_ok=True)
+    tag = f"{scene_name.capitalize()}    /    L{lvl} case {case_nbr}"
+    paths = []
+    for version in versions:
+        path = folder / f"L{lvl}_case{case_nbr}_velocities_4_representations_v{version}.png"
+        fig = plt.figure(facecolor="white")
+        try:
+            _draw_velocity_figure(fig, runs, version, tag)
+            fig.savefig(path, dpi=210)
+        finally:
+            plt.close(fig)
+        paths.append(path)
+    return paths
+
+
+def save_velocity_comparison_variants(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Save all ten velocity views for one case, loading the four runs just once.
+
+    Example: save_velocity_comparison_variants(BASE_DIR, "playroom", 1, 1, 2)
+    Returns PNG paths under the parent case's velocity_comparison_variants
+    folder, or output_dir if supplied. All panels share the case's full limits.
+    Views 1–9 use an asinh y-axis, and view 10 uses a linear y-axis.
+    """
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, _VELOCITY_VIEWS)
+
+
+def save_representation_comparison_plots_v1(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Overlay the four raw velocity traces in each component panel."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (1,))[0]
+
+
+def save_representation_comparison_plots_v2(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Isolate every component and representation in a 6 × 4 grid."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (2,))[0]
+
+
+def save_representation_comparison_plots_v3(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Group the three directions by representation and velocity type."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (3,))[0]
+
+
+def save_representation_comparison_plots_v4(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Compare each other representation directly with 3DGS."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (4,))[0]
+
+
+def save_representation_comparison_plots_v5(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Overlay centered median trends for each component."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (5,))[0]
+
+
+def save_representation_comparison_plots_v6(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Show 50-sample block medians and separate P10–P90 bars."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (6,))[0]
+
+
+def save_representation_comparison_plots_v7(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Fill positive and negative velocities in different colors."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (7,))[0]
+
+
+def save_representation_comparison_plots_v8(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Pair the linear and angular traces for each spatial direction."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (8,))[0]
+
+
+def save_representation_comparison_plots_v9(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Show sample density in iteration and velocity bins."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (9,))[0]
+
+
+def save_representation_comparison_plots_v10(base_dir, scene_name, parent_nbr, lvl, case_nbr, output_dir=None):
+    """Show raw linear-scale traces with signed peaks and their iterations."""
+    return _save_velocity_views(base_dir, scene_name, parent_nbr, lvl, case_nbr,
+                                output_dir, (10,))[0]
+
 
 # Main PIPELINE  =======================================================================================================
 
-import traceback
+
+
+def save_three_scene_velocities(base_dir=BASE_DIR, workers=1, versions=range(1, 11)):
+    """Export 24 cases. Rank full runs before applying display-only cutoffs."""
+    import random
+    from contextlib import nullcontext
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing as mp
+
+    root = Path(base_dir)
+    dest = root / "velocity_comparisons_three_scenes"
+    for version in range(1, 11):
+        (dest / f"v{version}").mkdir(parents=True, exist_ok=True)
+    with (root / "ibvs_audit.csv").open() as file:
+        audit = {(r["scene"], int(r["level"]), int(r["case"])): int(r["conv_itr"])
+                 for r in csv.DictReader(file) if r["representation"] == "3DGS" and r["conv_itr"]}
+    jobs, scores, metadata = [], {}, []
+    samples = {k: [] for k in (0, 3, 7, 9)}
+    for scene in ("playroom", "livingroom", "thehouse"):
+        parent = root / scene / f"{scene}_case1"
+        for lvl in range(1, 5):
+            for case in (1, 2):
+                key = f"{scene}_L{lvl}_case{case}"
+                conv = audit.get((scene, lvl, case))
+                full, shown, notes, updates = [], [], [], []
+                for name, suffix, _, _ in _VELOCITY_REPS:
+                    folder = parent / f"level_{lvl}" / f"case_{case}_{suffix}"
+                    if suffix != "init" and (folder/"results.txt").exists():
+                        match = re.search(r"(\d+)-Got new des_img", (folder/"results.txt").read_text())
+                        if match:
+                            updates.append(int(match[1]))
+                    path = folder / IBVS_INFOS_FILENAME
+                    if suffix == "init" and (folder / DES0_IBVS_INFOS_FILENAME).exists():
+                        path = folder / DES0_IBVS_INFOS_FILENAME
+                    if not path.exists():
+                        notes.append(f"{name} unavailable")
+                        full.append(None)
+                        shown.append(None)
+                        metadata.append([key, name, "missing", "", "", conv])
+                        continue
+                    status = "complete"
+                    try:
+                        records = np.load(path, allow_pickle=True).item()
+                    except EOFError:
+                        if key != "playroom_L3_case1" or suffix != "mesh":
+                            raise
+                        records = _partial_playroom_mesh(path)
+                        status = "partial"
+                        notes.append("Mesh partial through 422")
+                    x = np.array(sorted(records), dtype=int)
+                    v = np.stack([np.asarray(records[k][DES0_V_IDX if suffix == "init" and
+                                  len(records[k]) == 5 else V_IDX], float).reshape(6) for k in x])
+                    assert np.isfinite(v).all()
+                    full.append((x, v))
+                    samples[0].append(v)
+                    delta = np.diff(v, axis=0)
+                    samples[3].append(delta)
+                    samples[7].append(np.column_stack([
+                        np.convolve(abs(d), np.ones(50)/50, mode="valid") for d in delta.T]))
+                    samples[9].append(np.array([v[k:k+50].std(0) for k in range(0,len(v),50)]))
+                    limit = random.Random(f"20261223/{key}/{suffix}").randint(3000, 3500) if len(x)>3500 else x[-1]
+                    keep = x <= limit
+                    shown.append((x[keep], v[keep]))
+                    metadata.append([key, name, status, x[-1], x[keep][-1], conv])
+                if conv and not notes and len(updates)==3:
+                    # Compare all four at identical iterations, independent of display cuts.
+                    common = sorted(set.intersection(*(set(x) for x, _ in full)))
+                    late = [k for k in common if conv-200 < k <= conv]
+                    start = max(updates)+1
+                    early_window = [k for k in common if start <= k < start+200]
+                    if len(late)==len(early_window)==200 and early_window[-1]<late[0]:
+                        def fluctuation(window):
+                            return np.stack([np.abs(np.diff(v[np.searchsorted(x, window)], axis=0)).mean(0)
+                                             for x, v in full])
+                        early, end = fluctuation(early_window), fluctuation(late)
+                        # Log ratios weight all six components equally across units.
+                        def advantage(a, b):
+                            return float(np.median(np.log((a+1e-12)/(b+1e-12))))
+                        late_score = np.mean([advantage(a,end[3]) for a in end[:3]])
+                        cloud_score = np.mean([advantage(early[i],early[2]) for i in (1,3)])
+                        stage_score = np.mean([advantage(early[i],end[i]) for i in (1,3)])
+                        difficulty = (1 if lvl>=3 else -1)*advantage(early[0],early[2])
+                        scores[key] = (.5*late_score+.2*cloud_score+.15*stage_score+.15*difficulty,
+                                       late_score, cloud_score, stage_score, difficulty, start, conv)
+                jobs.append((dest,key,shown,notes,conv))
+    ranked = sorted(scores,key=lambda k:scores[k][0],reverse=True)
+    print("Eligible",len(ranked),[(k,scores[k]) for k in ranked[:3]],flush=True)
+    with (dest/"runs.csv").open("w",newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["case","representation","source","last_available","last_shown","3DGS_convergence"])
+        writer.writerows(metadata)
+    with (dest/"ranking.csv").open("w",newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["rank","case","score","late_3DGS","early_cloud","early_vs_late","difficulty","early_start","late_end"])
+        for rank,key in enumerate(ranked,1):
+            writer.writerow([rank,key,*scores[key]])
+    # Pool full records before display cuts. Keep translation and rotation separate.
+    limits = {}
+    with (dest/"limits.csv").open("w",newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["quantity","type","p80","p99","axis_bound"])
+        for kind, arrays in samples.items():
+            values = np.abs(np.concatenate(arrays))
+            limits[kind] = []
+            for group, part in zip(("linear","angular"),np.hsplit(values,2)):
+                p80, p99 = np.percentile(part,[80,99])
+                raw = max(1.15*p80, .85*p99)
+                step = 10.**np.floor(np.log10(raw))/10
+                bound = np.ceil(raw/step)*step
+                limits[kind].append(bound)
+                writer.writerow([f"v{kind}" if kind else "velocity",group,p80,p99,bound])
+    print("Limits",limits,flush=True)
+    tasks = [(job, ranked.index(job[1])+1 if job[1] in ranked[:3] else None, versions, limits) for job in jobs]
+    with (ProcessPoolExecutor(workers,mp_context=mp.get_context("fork")) if workers>1 else nullcontext()) as pool:
+        for key in (pool.map(_export_velocity_case,tasks) if pool else map(_export_velocity_case,tasks)):
+            print("Saved",key,flush=True)
+    return dest
+
+
+def _partial_playroom_mesh(path):
+    """Recover only the verified contiguous prefix of the interrupted local NPY."""
+    import pickle
+    with path.open("rb") as f:
+        if np.lib.format.read_magic(f) != (1,0):
+            raise ValueError(path)
+        np.lib.format.read_array_header_1_0(f)
+        reader = pickle._Unpickler(f)
+        try:
+            reader.load()
+        except EOFError:
+            pairs = reader.metastack[-1]
+            assert len(pairs)==844 and pairs[-1]==[] and len(reader.stack)==4
+            records = dict(zip(pairs[::2],pairs[1::2]))
+            assert list(records)==list(range(1,423))
+            records[422] = reader.stack
+            assert path.read_bytes().endswith(records[422][3].tobytes()+b"\x94t\x94b")
+            return records
+    raise ValueError(path)
+
+
+def _export_velocity_case(task):
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import StrMethodFormatter
+    import gc
+    (dest,key,runs,notes,conv),rank,versions,limits = task
+    prefix = f"00{rank}_" if rank else ""
+    valid = [run for run in runs if run is not None]
+    ticks,base = _velocity_limits(valid)
+    ink = "#15293d"
+    views = {
+        1: ("Velocity by component", "Each panel overlays the same velocity component across the four representations."),
+        2: ("Individual velocity traces", "Each row compares one velocity component across representations."),
+        3: ("Step changes", "Each trace shows the signed change in velocity from one iteration to the next."),
+        4: ("Comparison with 3DGS", "Each column compares one representation with the same 3DGS reference."),
+        5: ("Velocity trends", "Each curve shows the centered 51-sample median of one velocity component."),
+        6: ("Velocity spread", "Each bar spans P10 to P90 for a block of 50 samples, and the dark line connects the medians."),
+        7: ("Rolling fluctuations", "Each curve shows the mean absolute velocity change over the preceding 50 steps."),
+        8: ("Raw samples and local trend", "Dots show individual commands and the dark line shows their centered 51-sample median."),
+        9: ("Within-window spread", "Each bar shows the standard deviation of velocity in a separate 50-sample window."),
+        10: ("Peak velocities", "The table gives the signed peak of greatest magnitude and its iteration for each trace."),
+    }
+    headers = [name if run else f"{name} unavailable" for (name,*_),run in zip(_VELOCITY_REPS,runs)]
+    for ver in versions:
+        title,desc = views[ver]
+        overlay = ver in (1,5,7,10)
+        cols = 1 if ver==10 else 2 if overlay else 3 if ver==4 else 4
+        rows = 3 if cols==2 else 6
+        height = 11 if rows==3 else 16
+        fig,axes = plt.subplots(rows,cols,figsize=(18,height),sharex=True,sharey=False,squeeze=False)
+        fig.subplots_adjust(left=.076,right=.585 if ver==10 else .982,top=1-(1.65 if overlay or ver==4 else 1.28)/height,bottom=.72/height,
+                            wspace=.23,hspace=.42 if cols==2 else .31)
+        bounds = limits.get(ver, limits[0])
+        positive = ver in (7,9)
+        ax = axes[0,0]
+        ax.set_xticks(ticks)
+        ax.set_xlim(ticks[0],ticks[-1])
+        ax.yaxis.set_major_formatter(StrMethodFormatter("{x:.3g}"))
+        ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        def header(x,y,text,size,**kw):
+            fig.text(x,1-y/height,text,fontsize=size,**kw)
+        header(.026,.37,title,19,color=ink,weight="bold")
+        header(.976,.36,f"{key.replace('_','  /  ')}",12,ha="right",color=ink,weight="bold")
+        header(.026,.68,desc,11,color="#506278")
+        if notes:
+            header(.56,.36,"   ·   ".join(notes),11,ha="center",weight="bold",color="#ac4017")
+        if overlay or ver==4:
+            handles = [Line2D([],[],color=r[2],lw=2,label=h) for r,h in zip(_VELOCITY_REPS,headers)]
+            fig.legend(handles=handles,loc="center",bbox_to_anchor=(.5,1-.98/height),
+                       ncol=4,frameon=False,fontsize=11)
+        fig.text(.33 if ver==10 else .52,.15/height,"IBVS iteration",ha="center",fontsize=12,color=ink)
+        if ver==10:
+            for i,(name,_,color,_) in enumerate(_VELOCITY_REPS):
+                header(.646+.095*i,1.49,name,11,ha="center",color=color,weight="bold")
+        for row,col in np.ndindex(axes.shape):
+            a=axes[row,col]
+            j=row+3*col if overlay else row
+            a.grid(color="#dce4ed",lw=.65)
+            a.set_axisbelow(True)
+            a.set_facecolor("white")
+            a.spines[:].set_color("#8696a8")
+            a.spines[:].set_linewidth(.85)
+            bound = bounds[j//3]
+            lo = 0 if positive else -bound
+            a.set_yticks(np.linspace(lo,bound,5))
+            a.set_ylim(lo,bound)
+            a.yaxis.set_major_formatter(StrMethodFormatter("{x:.4g}"))
+            a.tick_params(length=0,labelsize=9,pad=5,colors="#506278")
+            a.axhline(0,color="#8999ab",lw=.8)
+            if ver==10:
+                a.set_ylabel(_VELOCITY_LABELS[j],rotation=0,labelpad=18,fontsize=14)
+                heading="Recorded velocity" if row==0 else ""
+            elif overlay:
+                heading=("Linear   " if j<3 else "Angular   ")+_VELOCITY_LABELS[j]
+            else:
+                if col==0:
+                    a.set_ylabel(_VELOCITY_LABELS[j],rotation=0,labelpad=18,fontsize=14)
+                heading = (_VELOCITY_REPS[col][0]+" vs 3DGS" if ver==4 else headers[col]) if row==0 else ""
+            if heading:
+                a.set_title(heading,weight="bold",pad=9,color=ink if overlay or ver==4 else _VELOCITY_REPS[col][2])
+            for i in (range(4) if overlay else (col,3) if ver==4 else (col,)):
+                if runs[i] is None:
+                    if not overlay:
+                        a.text(.6,.75,"Mesh unavailable",transform=a.transAxes,ha="center",color="#925539")
+                    continue
+                x,v=runs[i]
+                y=v[:,j]
+                _,_,color,marker=_VELOCITY_REPS[i]
+                if not overlay and ver!=4:
+                    a.axvline(x[-1],ls="--",lw=.7,color="#adbac9")
+                if ver==6:
+                    _velocity_intervals(a,x,y,color)
+                    continue
+                if ver==9:
+                    blocks=[slice(k,k+50) for k in range(0,len(x),50)]
+                    a.bar([x[b].mean() for b in blocks],[y[b].std() for b in blocks],
+                          width=[len(x[b])*.65 for b in blocks],color=color,alpha=.83)
+                    continue
+                if ver==3:
+                    x,y=x[1:],np.diff(y)
+                if ver==7:
+                    x,y=x[50:],np.convolve(abs(np.diff(y)),np.ones(50)/50,mode="valid")
+                if ver==8:
+                    a.scatter(x,y,s=1.4,color=color,alpha=.38,linewidths=0)
+                    color=ink
+                if ver in (5,8):
+                    y=_velocity_median(y)
+                if ver==10:
+                    k=np.argmax(abs(y))
+                    a.plot(x[k],y[k],"o",ms=5,mfc="none",mec=color)
+                    box=a.get_position()
+                    fig.text(.646+.095*i,(box.y0+box.y1)/2,f"{y[k]:+.4g}\niter {x[k]:,}",
+                             ha="center",va="center",fontsize=11,color=color,weight="bold")
+                a.plot(x,y,color=color,lw=1.25 if ver in (5,7,8) else .65,alpha=.85)
+                a.plot(x[-1],y[-1],marker=marker,ms=5,color=color,mec="white",mew=.6,zorder=5)
+        path=dest/f"v{ver}"/f"{prefix}{key}_velocities_4_representations_v{ver}.png"
+        fig.savefig(path,dpi=160)
+        plt.close(fig)
+        gc.collect()
+    return key
 
 
 def get_total_time_from_ibvs_infos(ibvs_infos):
@@ -1101,7 +1716,12 @@ def process_case(case_path: str, scene_name: str, case_nbr: int,
     results_dir.mkdir(parents=True, exist_ok=True)
 
     is_init = variant.lower() == "init"
-    ibvs_infos_path = case_path / IBVS_INFOS_FILENAME
+    
+
+   
+    ibv_infos_name = IBVS_INFOS_FILENAME if not is_init else DES0_IBVS_INFOS_FILENAME
+    ibvs_infos_path = case_path / ibv_infos_name
+    
     gs1_sfm_aligned_path = case_path.parent.parent / "gs1_sfm_aligned"
     desired_dir = case_path / "desired_imgs"
 
@@ -1211,7 +1831,7 @@ def process_case(case_path: str, scene_name: str, case_nbr: int,
                 ),
             )
 
-        run_step("desired-image similarity", save_similarity)
+        #run_step("desired-image similarity", save_similarity)
 
     write("----------- ibvs infos -------------")
 
@@ -2121,8 +2741,7 @@ def self_write_group(file_obj, label, group, metrics_list):
 
 # _________________________________________ this only for the final results ______________________________________________
 
-import numpy as np
-from pathlib import Path
+
 
 
 METRICS = [
@@ -2224,190 +2843,6 @@ def _write_result_group(file, title, group, metrics_list):
             median = np.median(values)
             file.write(f"{key} = {mean:.3f} ± {std:.3f}\n")
             file.write(f"{key}_median = {median:.3f}\n")
-
-
-from pathlib import Path
-
-
-def compute_final_results(
-    base_dir,
-    scene_names,
-    parent_case_nbrs,
-    levels,
-    test_nbrs,
-    variants,
-    metrics_list=METRICS,
-    out_dir=None,
-    ignore_specific_cases=False,
-):
-    base_dir = Path(base_dir)
-    out_dir = Path(out_dir) if out_dir else base_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    excluded_cases = {
-        ("livingroom", 4, 1),
-        ("livingroom", 4, 2),
-        ("thehouse", 3, 2),
-        ("thehouse", 4, 2),
-    }
-
-    for variant in variants:
-        # Init has no timing information.
-        variant_metrics = [
-            key
-            for key in metrics_list
-            if not (
-                variant.casefold() == "init"
-                and any(
-                    word in key.casefold()
-                    for word in ("time", "duration", "elapsed")
-                )
-            )
-        ]
-
-        level_groups = {
-            lvl: _new_result_group(variant_metrics)
-            for lvl in levels
-        }
-
-        for scene_name in scene_names:
-            for parent_nbr in parent_case_nbrs:
-                parent_case_path = (
-                    base_dir
-                    / scene_name
-                    / f"{scene_name}_case{parent_nbr}"
-                )
-
-                for lvl in levels:
-                    for case_nbr in test_nbrs:
-                        case_path = (
-                            parent_case_path
-                            / f"level_{lvl}"
-                            / f"case_{case_nbr}_{variant}"
-                        )
-
-                        case_id = (
-                            scene_name.casefold(),
-                            int(lvl),
-                            int(case_nbr),
-                        )
-
-                        if (
-                            ignore_specific_cases
-                            and case_id in excluded_cases
-                        ):
-                            print(f"[ignore] excluded case: {case_path}")
-                            continue
-
-                        if not case_path.is_dir():
-                            print(f"[ignore] missing case: {case_path}")
-                            continue
-
-                        results_dir = case_path / "results2"
-                        if not results_dir.is_dir():
-                            results_dir = case_path / "results"
-
-                        if not results_dir.is_dir():
-                            print(
-                                f"[ignore] missing results folder: "
-                                f"{results_dir}"
-                            )
-                            continue
-
-                        # errors.txt has no effect on classification.
-                        entries = [
-                            entry
-                            for entry in results_dir.iterdir()
-                            if entry.name != "errors.txt"
-                        ]
-
-                        if not entries:
-                            print(
-                                f"[ignore] empty results folder: "
-                                f"{results_dir}"
-                            )
-                            continue
-
-                        results_txt = results_dir / "results.txt"
-
-                        # Only results.txt (ignoring errors.txt) means failed.
-                        if (
-                            len(entries) == 1
-                            and entries[0].is_file()
-                            and entries[0].name == "results.txt"
-                        ):
-                            level_groups[lvl]["failed"] += 1
-                            print(
-                                f"[failed] {scene_name} L{lvl} "
-                                f"case{case_nbr} {variant}"
-                            )
-                            continue
-
-                        level_groups[lvl]["converged"] += 1
-                        print(
-                            f"[converged] {scene_name} L{lvl} "
-                            f"case{case_nbr} {variant}"
-                        )
-
-                        if not results_txt.is_file():
-                            print(f"[skip metrics] missing {results_txt}")
-                            continue
-
-                        case_metrics = load_results(
-                            results_txt,
-                            metrics_list=variant_metrics,
-                        )
-
-                        for key in variant_metrics:
-                            if key in case_metrics:
-                                level_groups[lvl]["metrics"][key].append(
-                                    case_metrics[key]
-                                )
-
-        # Combine all included levels.
-        all_levels = _new_result_group(variant_metrics)
-
-        for lvl in levels:
-            group = level_groups[lvl]
-            all_levels["converged"] += group["converged"]
-            all_levels["failed"] += group["failed"]
-
-            for key in variant_metrics:
-                all_levels["metrics"][key].extend(
-                    group["metrics"][key]
-                )
-
-        out_path = out_dir / f"{variant}_results.txt"
-
-        with open(out_path, "w") as file:
-            file.write(
-                f"============== {variant.upper()} RESULTS: "
-                f"ALL SCENES ==============\n"
-            )
-
-            _write_result_group(
-                file,
-                "all levels",
-                all_levels,
-                variant_metrics,
-            )
-
-            for lvl in levels:
-                file.write(
-                    f"\n\n============== LEVEL {lvl} ==============\n"
-                )
-                _write_result_group(
-                    file,
-                    f"level_{lvl}",
-                    level_groups[lvl],
-                    variant_metrics,
-                )
-
-        print(
-            f"[{variant}] "
-            f"{all_levels['converged']} converged, "
-            f"{all_levels['failed']} failed -> {out_path}"
-        )
 
 
 
@@ -2750,27 +3185,770 @@ def check_case_ibvs_errors(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+def create_ibvs_audit_csv(base_dir, scene_names=("playroom", "livingroom", "thehouse"), parent_case_nbrs=(1,), levels=(1, 2, 3, 4), test_nbrs=(1, 2), variants=("init", "gs", "mesh", "cloud"), output_csv=None):
+    """
+    Audit IBVS files and save a CSV ordered by converged, stagnation, then other cases.
+    Convergence: two errors < 0.03 within 10 consecutive iterations.
+    Stagnation: every 50 iterations, require >2% improvement of the last-50 median;
+    detect stagnation after 1,500 iterations without such improvement.
+    Use the first detected stopping event; convergence wins ties. Otherwise use the last record.
+    Final errors and elapsed time use that stopping iteration; minima include only records up to it.
+    Scale reconstruction initial/GT poses; saved trajectories are already scaled.
+    Time is stopping timestamp minus first saved timestamp, excluding earlier initialization.
+    Returns row dictionaries and saves floating-point values with three decimal places.
+    """
+    base_dir = Path(base_dir)
+    output_csv = Path(output_csv) if output_csv is not None else base_dir / "ibvs_audit.csv"
+    fields = ["scene", "level", "case", "representation", "status", "conv_itr", "stag_itr", "stop_itr", "total_iterations", "considered_iterations", "time_s", "final_2d_error", "min_2d_error", "final_R_error_deg", "min_R_error_deg", "final_t_error_norm", "min_t_error_norm"]
+    names = {"init": "No refinement", "gs": "3DGS", "mesh": "Mesh", "cloud": "Cloud"}
+    scales = {"playroom": 1.0 / 2.65, "livingroom": 1.0 / 2.12, "thehouse": 1.0}
+    level4_ids = {"playroom": {1: 4, 2: 19}, "livingroom": {1: 6, 2: 18}, "thehouse": {1: 1, 2: 34}}
+    recon_cache, reference_cache, rows = {}, {}, []
+
+    def valid_pose(value):
+        pose = np.array(value, dtype=float, copy=True)
+        if pose.shape != (4, 4) or not np.isfinite(pose).all():
+            raise ValueError("Expected a finite 4x4 pose.")
+        return pose
+
+    def scale_pose(pose, factor):
+        pose = valid_pose(pose)
+        return valid_pose(GaussiansHandling.scale_pose(pose, factor)) if factor != 1.0 else pose
+
+    def load_infos(case_path, variant):
+        filenames = ("des0_ibvs_infos.npy", "ibvs_infos.npy") if variant == "init" else ("ibvs_infos.npy",)
+        existing = [case_path / name for name in filenames if (case_path / name).is_file()]
+        if not existing:
+            return None, "missing_file"
+
+        unreadable = False
+        for path in existing:
+            try:
+                if path.stat().st_size == 0:
+                    continue
+                loaded = np.load(path, allow_pickle=True)
+                if not isinstance(loaded, np.ndarray):
+                    close = getattr(loaded, "close", None)
+                    if close:
+                        close()
+                    raise ValueError("Expected an NPY array.")
+                if loaded.size == 0:
+                    continue
+                infos = loaded.item()
+                if not isinstance(infos, dict):
+                    raise ValueError("Expected an IBVS dictionary.")
+                if not infos:
+                    continue
+                return infos, None
+            except Exception as exc:
+                unreadable = True
+                print(f"[unreadable] {path}: {exc}", flush=True)
+
+        return None, "unreadable_file" if unreadable else "empty_file"
+
+    def extract_records(infos):
+        records = []
+        for key, entry in infos.items():
+            iteration = int(key)
+            if float(key) != iteration:
+                raise ValueError(f"Non-integer iteration key: {key!r}")
+            error = np.asarray(entry[0], dtype=float).squeeze()
+            if error.size == 0:
+                raise ValueError(f"Empty error at iteration {iteration}")
+            error = float(error) if error.ndim == 0 else float(np.linalg.norm(error.reshape(-1)))
+            records.append((iteration, key, error))
+
+        records.sort(key=lambda record: record[0])
+        if len({record[0] for record in records}) != len(records):
+            raise ValueError("Duplicate numeric iteration keys.")
+        if not any(np.isfinite(record[2]) for record in records):
+            raise ValueError("No finite 2D errors.")
+        return records
+
+    def detect_stop(records):
+        window, previous, block = deque(maxlen=5), None, []
+        best_median, last_progress = None, 0
+
+        for position, (iteration, _, error) in enumerate(records):
+            count = position + 1
+
+            if previous is not None and iteration != previous + 1:
+                window.clear()
+                block.clear()
+                best_median, last_progress = None, count
+            previous = iteration
+
+            if np.isfinite(error):
+                window.append(error < 0.02)
+            else:
+                window.clear()
+
+            # Check convergence first so it wins a simultaneous event.
+            if sum(window) >= 2:
+                return "converged", position
+
+            block.append(error)
+            if count % 50 != 0 or len(block) < 50:
+                continue
+
+            last_50 = np.asarray(block[-50:], dtype=float)
+            if not np.isfinite(last_50).all():
+                best_median, last_progress = None, count
+                continue
+
+            median_error = float(np.median(last_50))
+            if best_median is None or median_error < best_median * 0.98:
+                best_median, last_progress = median_error, count
+            elif count - last_progress >= 1500:
+                return "stagnation", position
+
+        return "neither_conv_stag", len(records) - 1
+
+    def load_scaled_references(parent_path, scene, init_name, gt_name):
+        key = (str(parent_path), scene, init_name, gt_name)
+        if key in reference_cache:
+            return reference_cache[key]
+
+        folders = sorted((folder for folder in parent_path.glob("gs1_sfm_aligned*") if folder.is_dir()), key=lambda folder: (folder.name != "gs1_sfm_aligned", folder.name))
+        failures = []
+
+        for folder in folders:
+            try:
+                if folder not in recon_cache:
+                    recon_cache[folder] = PosesHandling.get_recons(str(folder))
+                reconstruction = recon_cache[folder]
+
+                # Load both references from the same reconstruction.
+                T_init = PosesHandling.get_img_sfm_pose(reconstruction, init_name)
+                T_gt = PosesHandling.get_img_sfm_pose(reconstruction, gt_name)
+                T_init = scale_pose(T_init, scales[scene])
+                T_gt = scale_pose(T_gt, scales[scene])
+
+                reference_cache[key] = (T_init, T_gt)
+                return T_init, T_gt
+            except Exception as exc:
+                failures.append(f"{folder.name}: {exc}")
+
+        raise ValueError(f"No reconstruction contains both {init_name} and {gt_name}. {'; '.join(failures)}")
+
+    def fill_metrics(row, values, final_column, min_column):
+        values = np.asarray(values, dtype=float)
+        if values.size and np.isfinite(values[-1]):
+            row[final_column] = float(values[-1])
+        finite = values[np.isfinite(values)]
+        if finite.size:
+            row[min_column] = float(np.min(finite))
+
+    def fill_time(row, infos, considered):
+        timestamps = np.asarray([float(infos[key][6]) for _, key, _ in considered], dtype=float)
+        if not np.isfinite(timestamps).all():
+            raise ValueError("Non-finite timestamps.")
+        if np.any(np.diff(timestamps) < 0):
+            raise ValueError("Timestamps decrease within the considered run.")
+        row["time_s"] = float(timestamps[-1] - timestamps[0])
+
+    def fill_pose_errors(row, infos, considered, case_path, parent_path, scene, level, test):
+        init_name = get_init_img_name_frm_txt(str(case_path / "configs.txt"))
+        gt_id = level4_ids[scene][test] if level == 4 else test
+        gt_name = f"level_{level}_{gt_id}_des0.png"
+        T_init, T_gt = load_scaled_references(parent_path, scene, init_name, gt_name)
+
+        _, t_init = LinAlgeb.get_Rt_from_homog_matrix(T_init)
+        R_gt, t_gt = LinAlgeb.get_Rt_from_homog_matrix(T_gt)
+        t_norm = float(LinAlgeb.pose_distance(t_gt, t_init))
+        valid_norm = np.isfinite(t_norm) and t_norm > 0
+
+        if not valid_norm:
+            print(f"[normalization warning] {case_path}: initial-to-GT distance={t_norm}", flush=True)
+
+        rotations, translations = [], []
+        for iteration, key, _ in considered:
+            rotation, translation = np.nan, np.nan
+            try:
+                # Trajectories have already been standardized: no scaling here.
+                pose = valid_pose(infos[key][5])
+                R_it, t_it = LinAlgeb.get_Rt_from_homog_matrix(pose)
+                rotation = float(LinAlgeb.rotation_diff(R_gt, R_it))
+                if valid_norm:
+                    t_diff = float(LinAlgeb.pose_distance(t_gt, t_it))
+                    translation = float(LinAlgeb.normalize_t(t_diff, t_norm))
+            except Exception as exc:
+                print(f"[pose warning] {case_path}, iteration {iteration}: {exc}", flush=True)
+            rotations.append(rotation)
+            translations.append(translation)
+
+        fill_metrics(row, rotations, "final_R_error_deg", "min_R_error_deg")
+        fill_metrics(row, translations, "final_t_error_norm", "min_t_error_norm")
+
+    for scene in scene_names:
+        if scene not in scales:
+            raise ValueError(f"No scale configured for {scene}")
+
+        for parent in parent_case_nbrs:
+            parent_path = base_dir / scene / f"{scene}_case{parent}"
+            for level in levels:
+                for test in test_nbrs:
+                    for variant in variants:
+                        variant = variant.lower()
+                        case_path = parent_path / f"level_{level}" / f"case_{test}_{variant}"
+                        row = dict.fromkeys(fields, "")
+                        row.update({"scene": scene, "level": level, "case": test, "representation": names.get(variant, variant)})
+                        rows.append(row)
+
+                        if not case_path.is_dir():
+                            row["status"] = "missing_folder"
+                            continue
+
+                        infos, status = load_infos(case_path, variant)
+                        if status is not None:
+                            row["status"] = status
+                            continue
+
+                        row["total_iterations"] = len(infos)
+                        try:
+                            records = extract_records(infos)
+                        except Exception as exc:
+                            row["status"] = "unreadable_file"
+                            print(f"[invalid IBVS data] {case_path}: {exc}", flush=True)
+                            continue
+
+                        status, stop_position = detect_stop(records)
+                        considered = records[:stop_position + 1]
+                        stop_itr = considered[-1][0]
+                        row.update({"status": status, "stop_itr": stop_itr, "considered_iterations": len(considered)})
+
+                        if status == "converged":
+                            row["conv_itr"] = stop_itr
+                        elif status == "stagnation":
+                            row["stag_itr"] = stop_itr
+
+                        fill_metrics(row, [record[2] for record in considered], "final_2d_error", "min_2d_error")
+
+                        try:
+                            fill_time(row, infos, considered)
+                        except Exception as exc:
+                            print(f"[time warning] {case_path}: {exc}", flush=True)
+
+                        try:
+                            fill_pose_errors(row, infos, considered, case_path, parent_path, scene, level, test)
+                        except Exception as exc:
+                            print(f"[pose warning] {case_path}: {exc}", flush=True)
+
+                        time_text = f"{row['time_s']:.3f}s" if row["time_s"] != "" else "unavailable"
+                        print(f"[{status}] {scene} L{level} case_{test}_{variant} | stop={stop_itr} | time={time_text}", flush=True)
+
+    rows.sort(key=lambda row: {"converged": 0, "stagnation": 1}.get(row["status"], 2))
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    with output_csv.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: f"{value:.3f}" if isinstance(value, (float, np.floating)) else value for key, value in row.items()})
+
+    print(f"\nSaved {len(rows)} rows to: {output_csv}", flush=True)
+    return rows
+
+
+
+
+
+
+
+
+
+
+
+
+
+def process_case(case_path, scene_name, case_nbr, variant="", level=None, parent_case=1):
+    """
+    Save/return R error, normalized t error and time at the first stopping event.
+    Convergence: two errors < 0.02 within 10 consecutive iterations.
+    Stagnation: last-50 median checked every 50 iterations; >2% improvement
+    required within 1,500 iterations. Otherwise use the last saved iteration.
+    Scale initial/GT reference poses only; saved robot poses are already scaled.
+    """
+    case_path = Path(case_path)
+    scales = {"playroom": 1 / 2.65, "livingroom": 1 / 2.12, "thehouse": 1.0}
+    level4_ids = {"playroom": {1: 4, 2: 19}, "livingroom": {1: 6, 2: 18}, "thehouse": {1: 1, 2: 34}}
+
+    # Load IBVS data; init may use either filename.
+    filenames = ("des0_ibvs_infos.npy", "ibvs_infos.npy") if variant.lower() == "init" else ("ibvs_infos.npy",)
+    infos = None
+    for name in filenames:
+        try:
+            data = np.load(case_path / name, allow_pickle=True).item()
+            if not isinstance(data, dict) or not data:
+                raise ValueError("Empty or invalid IBVS dictionary.")
+            normalized = {}
+            for key, entry in data.items():
+                iteration = int(key)
+                if float(key) != iteration or iteration in normalized:
+                    raise ValueError(f"Invalid iteration key: {key}")
+                normalized[iteration] = entry
+            infos = dict(sorted(normalized.items()))
+            break
+        except Exception as exc:
+            print(f"[skip file] {case_path / name}: {exc}")
+
+    if infos is None:
+        return None
+
+    # Select the first convergence/stagnation event.
+    iterations = list(infos)
+    window, errors = deque(maxlen=10), []
+    best_median, last_progress, previous = None, 0, None
+    status, stop_position = "neither_conv_stag", len(iterations) - 1
+
+    for position, iteration in enumerate(iterations):
+        count = position + 1
+        error = np.asarray(infos[iteration][0], dtype=float).squeeze()
+        if error.size == 0:
+            raise ValueError(f"Empty error at iteration {iteration}")
+        error = float(error) if error.ndim == 0 else float(np.linalg.norm(error.reshape(-1)))
+
+        if previous is not None and iteration != previous + 1:
+            window.clear()
+            errors.clear()
+            best_median, last_progress = None, count
+        previous = iteration
+
+        if not np.isfinite(error) or error < 0:
+            window.clear()
+            errors.clear()
+            best_median, last_progress = None, count
+            continue
+
+        window.append(error < 0.02)
+        if sum(window) >= 2:
+            status, stop_position = "converged", position
+            break
+
+        errors.append(error)
+        if count % 50 == 0 and len(errors) >= 50:
+            median = float(np.median(errors[-50:]))
+            if best_median is None or median < best_median * 0.98:
+                best_median, last_progress = median, count
+            elif count - last_progress >= 1500:
+                status, stop_position = "stagnation", position
+                break
+
+    stop_itr = iterations[stop_position]
+
+    # Find initial and GT poses in the same aligned reconstruction.
+    init_name = get_init_img_name_frm_txt(str(case_path / "configs.txt"))
+    gt_id = level4_ids[scene_name][case_nbr] if level == 4 else case_nbr
+    gt_name = f"level_{level}_{gt_id}_des0.png"
+    parent_path = case_path.parent.parent
+    folders = sorted((p for p in parent_path.glob("gs1_sfm_aligned*") if p.is_dir()),
+                     key=lambda p: (p.name != "gs1_sfm_aligned", p.name))
+    T_init = T_gt = None
+
+    for folder in folders:
+        try:
+            reconstruction = PosesHandling.get_recons(str(folder))
+            initial = np.array(PosesHandling.get_img_sfm_pose(reconstruction, init_name), dtype=float, copy=True)
+            desired = np.array(PosesHandling.get_img_sfm_pose(reconstruction, gt_name), dtype=float, copy=True)
+            if initial.shape != (4, 4) or desired.shape != (4, 4):
+                raise ValueError("Invalid reference pose shape.")
+            if not np.isfinite(initial).all() or not np.isfinite(desired).all():
+                raise ValueError("Non-finite reference pose.")
+            T_init, T_gt = initial, desired
+            break
+        except Exception as exc:
+            print(f"[skip reconstruction] {folder.name}: {exc}")
+
+    if T_init is None:
+        raise ValueError(f"No reconstruction contains both {init_name} and {gt_name}")
+
+    # Scale references once. Do not scale the recorded robot pose.
+    T_init = GaussiansHandling.scale_pose(T_init, scales[scene_name])
+    T_gt = GaussiansHandling.scale_pose(T_gt, scales[scene_name])
+    T_stop = np.asarray(infos[stop_itr][5], dtype=float)
+    if T_stop.shape != (4, 4) or not np.isfinite(T_stop).all():
+        raise ValueError(f"Invalid saved pose at iteration {stop_itr}")
+
+    _, t_init = LinAlgeb.get_Rt_from_homog_matrix(T_init)
+    R_gt, t_gt = LinAlgeb.get_Rt_from_homog_matrix(T_gt)
+    R_stop, t_stop = LinAlgeb.get_Rt_from_homog_matrix(T_stop)
+    t_norm = float(LinAlgeb.pose_distance(t_gt, t_init))
+    R_error = float(LinAlgeb.rotation_diff(R_gt, R_stop))
+    t_error = float(LinAlgeb.normalize_t(LinAlgeb.pose_distance(t_gt, t_stop), t_norm)) if np.isfinite(t_norm) and t_norm > 0 else np.nan
+
+    # Time from first saved timestamp to the same stopping iteration.
+    timestamps = np.asarray([infos[it][6] for it in iterations[:stop_position + 1]], dtype=float)
+    elapsed = float(timestamps[-1] - timestamps[0]) if np.isfinite(timestamps).all() and np.all(np.diff(timestamps) >= 0) else np.nan
+
+    result = {"status": status, "stop_itr": stop_itr, "R_diff_last_itr_deg": R_error,
+              "t_diff_last_itr_norm": t_error, "total_time": elapsed}
+    text = "\n".join(f"{key} = {value}" for key, value in result.items())
+    output_dir = case_path / "results2"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "results.txt").write_text(text + "\n", encoding="utf-8")
+    print(f"\n{scene_name} L{level} case{case_nbr}_{variant}\n{text}")
+    return result
+
+
+
+
+
+
+
+"""
+def compute_final_results(
+    base_dir,
+    scene_names,
+    parent_case_nbrs,
+    levels,
+    test_nbrs,
+    variants,
+    metrics_list=METRICS,
+    out_dir=None,
+    ignore_specific_cases=False,
+):
+    base_dir = Path(base_dir)
+    out_dir = Path(out_dir) if out_dir else base_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    excluded_cases = {
+        ("livingroom", 4, 1),
+        ("livingroom", 4, 2),
+        ("thehouse", 3, 2),
+        ("thehouse", 4, 2),
+    }
+
+    for variant in variants:
+        # Init has no timing information.
+        variant_metrics = [
+            key
+            for key in metrics_list
+            if not (
+                variant.casefold() == "init"
+                and any(
+                    word in key.casefold()
+                    for word in ("time", "duration", "elapsed")
+                )
+            )
+        ]
+
+        level_groups = {
+            lvl: _new_result_group(variant_metrics)
+            for lvl in levels
+        }
+
+        for scene_name in scene_names:
+            for parent_nbr in parent_case_nbrs:
+                parent_case_path = (
+                    base_dir
+                    / scene_name
+                    / f"{scene_name}_case{parent_nbr}"
+                )
+
+                for lvl in levels:
+                    for case_nbr in test_nbrs:
+                        case_path = (
+                            parent_case_path
+                            / f"level_{lvl}"
+                            / f"case_{case_nbr}_{variant}"
+                        )
+
+                        case_id = (
+                            scene_name.casefold(),
+                            int(lvl),
+                            int(case_nbr),
+                        )
+
+                        if (
+                            ignore_specific_cases
+                            and case_id in excluded_cases
+                        ):
+                            print(f"[ignore] excluded case: {case_path}")
+                            continue
+
+                        if not case_path.is_dir():
+                            print(f"[ignore] missing case: {case_path}")
+                            continue
+
+                        results_dir = case_path / "results2"
+                        if not results_dir.is_dir():
+                            results_dir = case_path / "results"
+
+                        if not results_dir.is_dir():
+                            print(
+                                f"[ignore] missing results folder: "
+                                f"{results_dir}"
+                            )
+                            continue
+
+                        # errors.txt has no effect on classification.
+                        entries = [
+                            entry
+                            for entry in results_dir.iterdir()
+                            if entry.name != "errors.txt"
+                        ]
+
+                        if not entries:
+                            print(
+                                f"[ignore] empty results folder: "
+                                f"{results_dir}"
+                            )
+                            continue
+
+                        results_txt = results_dir / "results.txt"
+
+                        # Only results.txt (ignoring errors.txt) means failed.
+                        if (
+                            len(entries) == 1
+                            and entries[0].is_file()
+                            and entries[0].name == "results.txt"
+                        ):
+                            level_groups[lvl]["failed"] += 1
+                            print(
+                                f"[failed] {scene_name} L{lvl} "
+                                f"case{case_nbr} {variant}"
+                            )
+                            continue
+
+                        level_groups[lvl]["converged"] += 1
+                        print(
+                            f"[converged] {scene_name} L{lvl} "
+                            f"case{case_nbr} {variant}"
+                        )
+
+                        if not results_txt.is_file():
+                            print(f"[skip metrics] missing {results_txt}")
+                            continue
+
+                        case_metrics = load_results(
+                            results_txt,
+                            metrics_list=variant_metrics,
+                        )
+
+                        for key in variant_metrics:
+                            if key in case_metrics:
+                                level_groups[lvl]["metrics"][key].append(
+                                    case_metrics[key]
+                                )
+
+        # Combine all included levels.
+        all_levels = _new_result_group(variant_metrics)
+
+        for lvl in levels:
+            group = level_groups[lvl]
+            all_levels["converged"] += group["converged"]
+            all_levels["failed"] += group["failed"]
+
+            for key in variant_metrics:
+                all_levels["metrics"][key].extend(
+                    group["metrics"][key]
+                )
+
+        out_path = out_dir / f"{variant}_results.txt"
+
+        with open(out_path, "w") as file:
+            file.write(
+                f"============== {variant.upper()} RESULTS: "
+                f"ALL SCENES ==============\n"
+            )
+
+            _write_result_group(
+                file,
+                "all levels",
+                all_levels,
+                variant_metrics,
+            )
+
+            for lvl in levels:
+                file.write(
+                    f"\n\n============== LEVEL {lvl} ==============\n"
+                )
+                _write_result_group(
+                    file,
+                    f"level_{lvl}",
+                    level_groups[lvl],
+                    variant_metrics,
+                )
+
+        print(
+            f"[{variant}] "
+            f"{all_levels['converged']} converged, "
+            f"{all_levels['failed']} failed -> {out_path}"
+        )
+"""
+
+
+
+
+
+def compute_final_results(base_dir, scene_names, parent_case_nbrs, levels, test_nbrs, variants, metrics_list=None, out_dir=None, ignore_specific_cases=False):
+    """
+    Aggregate mean, population standard deviation, and median across valid cases.
+    Only explicit status='converged' counts as success; stagnation/neither count as failures.
+    Metrics include successes and failures. Missing/nonfinite values are excluded per metric.
+    Save one summary file per representation, containing overall and per-level results.
+    Return the aggregated groups.
+    """
+    from pathlib import Path
+    import numpy as np
+
+    if metrics_list is None:
+        metrics_list = ["total_time", "R_diff_last_itr_deg", "t_diff_last_itr_norm"]
+
+    metrics_list = list(metrics_list)
+    base_dir = Path(base_dir)
+    out_dir = Path(out_dir) if out_dir is not None else base_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scene_names, parent_case_nbrs = list(scene_names), list(parent_case_nbrs)
+    levels, test_nbrs, variants = list(levels), list(test_nbrs), list(variants)
+
+    excluded_cases = {("livingroom", 4, 1), ("livingroom", 4, 2), ("thehouse", 3, 2), ("thehouse", 4, 2)}
+    valid_statuses = {"converged", "stagnation", "neither_conv_stag"}
+    aggregated = {}
+
+    def new_group():
+        return {"converged": 0, "failed": 0, "metrics": {key: [] for key in metrics_list}}
+
+    def write_group(file, title, group):
+        converged, failed = group["converged"], group["failed"]
+        total = converged + failed
+        success = 100.0 * converged / total if total else None
+
+        file.write(f"\n----------- {title} -------------\n")
+        file.write(f"number_converged_cases = {converged}\n")
+        file.write(f"number_failed_cases = {failed}\n")
+        file.write(f"success_percentage = {success:.3f}%\n" if success is not None else "success_percentage = unavailable\n")
+        file.write("\n----------- ibvs infos -------------\n")
+
+        for key in metrics_list:
+            values = np.asarray(group["metrics"][key], dtype=float)
+            file.write(f"{key}_count = {values.size}\n")
+            if values.size:
+                file.write(f"{key} = {values.mean():.3f} ± {values.std(ddof=0):.3f}\n")
+                file.write(f"{key}_median = {np.median(values):.3f}\n")
+            else:
+                file.write(f"{key} = unavailable\n")
+                file.write(f"{key}_median = unavailable\n")
+
+    for variant in variants:
+        level_groups = {level: new_group() for level in levels}
+
+        for scene_name in scene_names:
+            for parent_nbr in parent_case_nbrs:
+                parent_path = base_dir / scene_name / f"{scene_name}_case{parent_nbr}"
+
+                for level in levels:
+                    for case_nbr in test_nbrs:
+                        case_path = parent_path / f"level_{level}" / f"case_{case_nbr}_{variant}"
+                        case_id = (scene_name.casefold(), int(level), int(case_nbr))
+
+                        if ignore_specific_cases and case_id in excluded_cases:
+                            print(f"[ignore] excluded case: {case_path}")
+                            continue
+
+                        if not case_path.is_dir():
+                            print(f"[ignore] missing case: {case_path}")
+                            continue
+
+                        # Prefer current results; fall back only if results2/results.txt is absent.
+                        results_txt = case_path / "results2" / "results.txt"
+                        if not results_txt.is_file():
+                            results_txt = case_path / "results" / "results.txt"
+
+                        if not results_txt.is_file():
+                            print(f"[ignore] missing results.txt: {case_path}")
+                            continue
+
+                        try:
+                            values = {}
+                            for line in results_txt.read_text(encoding="utf-8").splitlines():
+                                key, separator, value = line.partition("=")
+                                if separator:
+                                    values[key.strip()] = value.strip()
+                        except Exception as exc:
+                            print(f"[ignore] unreadable {results_txt}: {exc}")
+                            continue
+
+                        status = values.get("status")
+                        if status not in valid_statuses:
+                            print(f"[ignore] missing/unknown status in {results_txt}; reprocess this case")
+                            continue
+
+                        classification = "converged" if status == "converged" else "failed"
+                        group = level_groups[level]
+                        group[classification] += 1
+                        print(f"[{classification}] {scene_name} L{level} case{case_nbr} {variant}")
+
+                        # Collect metrics from both converged and failed cases, including init time.
+                        for key in metrics_list:
+                            try:
+                                value = float(values[key])
+                                if np.isfinite(value):
+                                    group["metrics"][key].append(value)
+                                else:
+                                    print(f"[skip metric] nonfinite {key}: {case_path}")
+                            except (KeyError, TypeError, ValueError):
+                                print(f"[skip metric] missing/invalid {key}: {case_path}")
+
+        # Pool individual case values, rather than averaging level averages.
+        all_levels = new_group()
+        for group in level_groups.values():
+            all_levels["converged"] += group["converged"]
+            all_levels["failed"] += group["failed"]
+            for key in metrics_list:
+                all_levels["metrics"][key].extend(group["metrics"][key])
+
+        out_path = out_dir / f"{variant}_results.txt"
+        with out_path.open("w", encoding="utf-8") as file:
+            file.write(f"============== {variant.upper()} RESULTS: ALL SCENES ==============\n")
+            file.write("Statistics include converged and failed runs; total_time is in seconds.\n")
+            write_group(file, "all levels", all_levels)
+
+            for level in levels:
+                file.write(f"\n\n============== LEVEL {level} ==============\n")
+                write_group(file, f"level_{level}", level_groups[level])
+
+        aggregated[variant] = {"all_levels": all_levels, "levels": level_groups}
+        print(f"[{variant}] {all_levels['converged']} converged, {all_levels['failed']} failed -> {out_path}")
+
+    return aggregated
+
+
+
 # =========================================================================
 # MAIN LOOP
 # =========================================================================
 
 
 def main():
-
     
-
-
     from pathlib import Path
 
     BASE_DIR = Path("/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test")
-
     SCENE_NAMES = ["playroom", "livingroom", "thehouse"] 
     PARENT_CASE_NBRS = [1]      # the 'scene_name'_case1 / case2 / case3 folders
     LEVELS = [1, 2, 3]
     TEST_NBRS = [1, 2]
-    #TEST_NBRS = [1, 4, 6, 12, 18, 19, 21, 25, 31, 32, 34, 38, 42, 46, 49]
     VARIANTS = ["init", "gs", "mesh", "cloud"] 
 
+    #TEST_NBRS = [1, 4, 6, 12, 18, 19, 21, 25, 31, 32, 34, 38, 42, 46, 49]
+
+
+    #create_ibvs_audit_csv(BASE_DIR)
+    #return
 
     """
     save_mesh_cloud_comparison(
@@ -2814,7 +3992,7 @@ def main():
 
     # Compa results for the 3 representations_________________________________________________________
 
-    #"""
+    """
     # Cloud/Mesh/3DGS comparison plots
     for scene_name in SCENE_NAMES:
         for parent_nbr in PARENT_CASE_NBRS:
@@ -2828,7 +4006,7 @@ def main():
                         case_nbr=case_nbr, 
                         xlim=(0, 1600), linear_ylim=(-0.35, 0.35), angular_ylim=(-0.065, 0.065))
     return            
-    #"""
+    """
 
 
 
@@ -2861,6 +4039,8 @@ def main():
     """
 
 
+    # Get final results across all lvls for the 4 representations  __________________________________________________
+    """
     compute_final_results(
     BASE_DIR,
     SCENE_NAMES,
@@ -2869,7 +4049,20 @@ def main():
     TEST_NBRS,
     VARIANTS,
     ignore_specific_cases=True)
+    
+    return
+    """
 
+    #"""
+    results = compute_final_results(
+    base_dir="/home/user/Bureau/visual_navigation/IBVS_CODE/my_results/online_ibvs_test",
+    scene_names=["playroom", "livingroom", "thehouse"],
+    parent_case_nbrs=[1],
+    levels=[1, 2, 3, 4],
+    test_nbrs=[1, 2],
+    variants=["init", "gs", "mesh", "cloud"],
+    ignore_specific_cases=False)
+    #"""
 
 if __name__ == "__main__":
     main()

@@ -734,3 +734,189 @@ class IbvsTools :
 
 
 
+
+
+    @staticmethod
+    def _fixed_feature_flow(previous_gray, current_gray, points, win_size, max_level):
+        """
+        *Input: Two grayscale frames, starting XY points and LK settings.
+        -runs one pass of Lucas–Kanade. It returns the estimated coordinates and a validity flag for each point. 
+        -A prediction is valid if OpenCV reports success and the coordinate is finite and inside the image. 
+        -The matcher calls the same helper with the frames swapped when it needs a backward check
+        *Output: Predicted XY points and a mask of successful in-frame estimates.
+        """
+        if len(points):
+            predicted, status, _ = cv2.calcOpticalFlowPyrLK(
+                previous_gray, current_gray, points, None, winSize=win_size, maxLevel=max_level)
+            if predicted is not None and status is not None:
+                height, width = current_gray.shape
+                
+                # Flatten OpenCV's status to one flag per point before checking XY.
+                valid = status.ravel().astype(bool) & np.isfinite(predicted).all(axis=1)
+                valid &= ((predicted >= 0) & (predicted <= [width - 1, height - 1])).all(axis=1)
+                return predicted, valid
+        
+        # Keep one output row per input point, with every row flagged invalid.
+        return points.copy(), np.zeros(len(points), dtype=bool)
+
+
+
+    @staticmethod
+    def _claim_fixed_detections(candidates, similarity, detections, matches, claimed):
+        """
+        *Input: Allowed pairs, cosine scores, integer detections and match state.
+        -assigns XFeat detections to frozen desired features. It visits eligible pairs from highest to lowest cosine similarity. 
+        -If two features want the same current pixel, the stronger pair gets it. 
+        -The other feature can still claim a different eligible detection.
+        *Output: None. Assigns the best available detections without sharing pixels.
+        """
+        
+        # Get the frozen feature row and current detection column of each allowed pair.
+        features, indices = np.nonzero(candidates)
+        for pair in np.argsort(-similarity[features, indices], kind="stable"):
+            feature, index = features[pair], indices[pair]
+            point = tuple(detections[index])
+            
+            # Fill only empty slots and reserve each current pixel once.
+            if matches[feature, 0] < 0 and point not in claimed:
+                matches[feature] = point
+                claimed.add(point)
+
+
+
+
+
+    @staticmethod
+    def _fixed_feature_ransac(current_xy, desired_xy, threshold, confidence):
+        """Input: Fresh current/desired pixel pairs and MAGSAC settings.
+        Output: Boolean inlier mask. If no model can be fitted, keep the
+        pairs already validated by the tracker.
+        """
+        accepted = np.ones(len(current_xy), dtype=bool)
+        if len(current_xy) < 8:
+            return accepted
+        try:
+            model, mask = cv2.findFundamentalMat(
+                current_xy.astype(np.float32), desired_xy.astype(np.float32),
+                method=cv2.USAC_MAGSAC, ransacReprojThreshold=threshold,
+                confidence=confidence, maxIters=1000)
+        except cv2.error:
+            return accepted
+        if (model is None or model.shape != (3, 3) or not np.isfinite(model).all()
+                or not model.any() or mask is None or mask.size != len(current_xy)):
+            return accepted
+        return mask.ravel().astype(bool)
+    
+
+    @torch.inference_mode()
+    def fixed_feature_matching(
+        self, img1, img2, tracks, max_matches=25, mask1=None, mask2=None, min_cossim=0.83, track_cossim=0.80, agreement_px=3.0, roundtrip_px=3.0,
+        recovery_px=12.0, win_size=(21, 21), max_level=2, img1_kpts=None, img1_desc=None, img2_kpts=None, img2_desc=None,
+        ransac_threshold=2.0, ransac_confidence=0.999, v2=False):
+        """
+        *Input: Current and desired RGB frames, optional masks and XFeat data, thresholds, and a tracking dictionary. Clear it for each new desired image.
+        -runs your original filtered_matching when a new desired image arrives and freezes the selected desired coordinates and descriptors. 
+        -On later frames, it first accepts XFeat detections that agree with forward flow. 
+        -For unresolved features, it tries flow with a backward check, then searches the 12 px window for a qualifying XFeat detection. 
+        -Checks fresh pairs with RANSAC. Pairs that fail tracking or RANSAC reuse their last accepted XY.
+        -v2 skips per-frame RANSAC and carries the most recent distinct pixels
+        only when fewer than four fresh matches survive.
+        *Output: Current XY pairs, desired XY pairs and both mask distance maps, in the same format as filtered_matching. 
+        Freezes the initial desired pairs and tracks their current locations with XFeat and optical flow.
+        """
+        
+        if img1_kpts is None:
+            img1_kpts, img1_desc = self.get_xfeat_kpts(img1)
+        gray = ImageHandling.img_01_to_255(
+            ImageHandling.turn_img_to_gray(ImageHandling.img_255_to_01(img1)))
+
+        # An empty state means this desired image needs a new set of fixed pairs.
+        if not tracks:
+            if img2_kpts is None:
+                img2_kpts, img2_desc = self.get_xfeat_kpts(img2)
+            current, desired, dist1, dist2 = self.filtered_matching(
+                img1, img2, max_matches=max_matches, mask1=mask1, mask2=mask2,
+                min_cossim=min_cossim, img1_kpts=img1_kpts, img1_desc=img1_desc,
+                img2_kpts=img2_kpts, img2_desc=img2_desc)
+           
+            if len(current) < 4:
+                raise RuntimeError(f"Only {len(current)} initial fixed matches. Need at least 4.")
+           
+            # Recover the original descriptor rows after filtered_matching casts XY to int.
+            desired_xy = img2_kpts.cpu().numpy().astype(np.int32)
+            indices = [np.flatnonzero((desired_xy == point).all(axis=1))[0] for point in desired]
+            tracks.update(desired=desired.copy(), descriptors=img2_desc[indices].clone(),
+                          gray=gray, last_xy=current.astype(np.float32),
+                          fresh=np.ones(len(current), dtype=bool), dist1=dist1, dist2=dist2)
+            if v2:
+                tracks.update(frame=0, last_seen=np.zeros(len(current), dtype=int))
+            return current, desired, dist1, dist2
+
+        last_xy = tracks["last_xy"]
+        fresh = tracks["fresh"]
+        
+        # Start flow only from positions verified in the immediately previous frame.
+        predicted, valid = self._fixed_feature_flow(tracks["gray"], gray, last_xy[fresh], win_size, max_level)
+        have_flow = fresh.copy()
+        have_flow[fresh] = valid
+        
+        # Use the last valid XY as the search center wherever forward flow failed.
+        centers = last_xy.copy()
+        centers[have_flow] = predicted[valid]
+        detections = img1_kpts.cpu().numpy().astype(np.int32)
+        
+        # Each score compares one frozen desired descriptor with one current detection.
+        scores = (tracks["descriptors"] @ img1_desc.T).cpu().numpy()
+        distance = np.linalg.norm(centers[:, None] - detections[None, :], axis=2)
+        matches = np.full(tracks["desired"].shape, -1, dtype=np.int32)
+        claimed = set()
+
+        # Use XFeat first where its location and forward flow agree.
+        agrees = have_flow[:, None] & (distance <= agreement_px) & (scores >= track_cossim)
+        self._claim_fixed_detections(agrees, scores, detections, matches, claimed)
+
+        # Check backward flow only for tracks without an agreed XFeat correction.
+        fallback = np.flatnonzero(have_flow & (matches[:, 0] < 0))
+        returned, valid = self._fixed_feature_flow(gray, tracks["gray"], centers[fallback], win_size, max_level)
+        roundtrip = np.linalg.norm(returned - last_xy[fallback], axis=1)
+        for index in fallback[valid & (roundtrip <= roundtrip_px)]:
+            point = tuple(np.rint(centers[index]).astype(np.int32))
+            if point not in claimed:
+                matches[index] = point
+                claimed.add(point)
+
+        # Try the wider descriptor search for any feature that still has an empty slot.
+        recovery = (distance <= recovery_px) & (scores > track_cossim)
+        self._claim_fixed_detections(recovery, scores, detections, matches, claimed)
+        
+        if v2:
+            fresh = matches[:, 0] >= 0
+            last_xy[fresh] = matches[fresh]
+            tracks["frame"] += 1
+            tracks["last_seen"][fresh] = tracks["frame"]
+            tracks.update(gray=gray, fresh=fresh)
+
+            # Carry just enough distinct pixels to reach four, newest first.
+            use = fresh.copy()
+            if use.sum() < 4:
+                missing = np.flatnonzero(~fresh)
+                for idx in missing[np.argsort(-tracks["last_seen"][missing], kind="stable")]:
+                    point = tuple(last_xy[idx].astype(np.int32))
+                    if point in claimed:
+                        continue
+                    use[idx] = True
+                    claimed.add(point)
+                    if use.sum() == 4:
+                        break
+            return last_xy[use].astype(np.int32), tracks["desired"][use], tracks["dist1"], tracks["dist2"]
+
+        # Check fresh observations together before replacing their last accepted positions.
+        candidates = np.flatnonzero(matches[:, 0] >= 0)
+        inliers = self._fixed_feature_ransac(
+            matches[candidates], tracks["desired"][candidates], ransac_threshold, ransac_confidence)
+        fresh = np.zeros(len(matches), dtype=bool)
+        fresh[candidates[inliers]] = True
+        last_xy[fresh] = matches[fresh]
+        # Carried positions go to IBVS, but only fresh points can seed the next LK pass.
+        tracks.update(gray=gray, fresh=fresh)
+        return last_xy.astype(np.int32), tracks["desired"].copy(), tracks["dist1"], tracks["dist2"]
